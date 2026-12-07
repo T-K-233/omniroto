@@ -1,0 +1,10 @@
+# The environment of tools/bind_robot.py on Python 3.12, the versions that wrote the shipped bindings
+# (docs/robots.md, Adding a robot):
+#   uv run --no-project --python 3.12 --with-requirements tools/bind_requirements.txt \
+#       python tools/bind_robot.py ASSET_DIR RIG.npz
+numpy==1.26.4
+scipy==1.17.1
+mujoco==3.3.7
+torch==2.4.1
+trimesh==5.1.1
+embreex==4.4.0
