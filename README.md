@@ -1,9 +1,10 @@
 # roto
 
-roto is a Python package for whole-trajectory motion retargeting of human motion onto MuJoCo humanoid robots. Its C++
-core, the extension module `roto._core`, holds the numeric kernels. The Python modules on it: `roto.kin` (kinematics
-helpers), `roto.hull` (the signed distance to a convex hull), `roto.collision` (the self-collision pairs of a robot),
-`roto.ground` (the static ground of a clip) and `roto.ocp` (the HPIPM step QPs).
+roto retargets human motion onto MuJoCo humanoid robots. It solves each clip as one trajectory optimization over the
+robot joint positions at every frame, with one sequential quadratic programming (SQP) solve over the whole clip.
+Joint ranges, the ranges of the MJCF's limited fixed tendons, joint velocity limits and the ground (the floor, or a
+terrain of boxes) are hard constraints that every SQP iterate holds. The outputs are training data for robot
+motion-tracking policies.
 
 ## Robots
 
@@ -23,12 +24,16 @@ git clone https://github.com/qiayuanl/roto && cd roto
 uv sync              # Python 3.14 environment; builds roto's C++ core
 ```
 
+roto runs from its source checkout, which holds the robot assets.
+
 ## Acknowledgements
 
 - [UMR](https://github.com/hanyang9/UMR): the humanoid slots come from UMR's correspondence pipeline. The humanoid
   bind poses come from UMR.
 - [HPIPM](https://github.com/giaf/hpipm) and [BLASFEO](https://github.com/giaf/blasfeo): HPIPM, on BLASFEO's linear
   algebra, solves every QP. The C++ core links both and patches HPIPM.
+- [OCS2](https://github.com/leggedrobotics/ocs2): as in OCS2's SQP solver, each iteration solves one optimal-control
+  QP with one stage per frame.
 - [mjlab](https://github.com/mujocolab/mjlab): the G1 model and meshes (commit 55182f0); the sphere hands are the
   hand collider of the G1 in an unpublished fork of mjlab.
 - [MuJoCo](https://github.com/google-deepmind/mujoco), [nanobind](https://github.com/wjakob/nanobind) and the robot
