@@ -131,6 +131,7 @@ in flight. A PARC clip adds its terrain. `run` and `run_parc` append one line pe
 - [docs/output.md](docs/output.md): the npz, the solver info, the summary line, the QA record
 - [docs/formulation.md](docs/formulation.md): the cost, the hard constraints, the solver, the known limitations
 - [docs/development.md](docs/development.md): layout, tests, lint, docs build, tools
+- [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md): the checks of a change, the changes of a version
 
 ## Acknowledgements
 

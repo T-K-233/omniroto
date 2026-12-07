@@ -1,0 +1,44 @@
+# Changelog
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-07
+
+### Added
+
+- Whole-trajectory retargeting of human motion onto MuJoCo humanoid robots: one SQP over the whole clip, with HPIPM
+  step QPs of one stage per frame in the C++ core `roto._core`. Joint ranges, the ranges of the MJCF's limited fixed
+  tendons, joint velocity limits and the ground are hard constraints that every SQP iterate holds.
+- The ground of a clip: a set of boxes, each finite or a floor z <= c (the floor plane z = 0, or the blocks of a PARC
+  terrain). On every box the floor samples, and on every finite box also the collider of every robot body (the convex
+  hull of its visual meshes), keep `ground_margin`; a root translation clears them, and the slots near the source
+  ground copy the source motion along the ground.
+- The warm start of the SQP: the same problem solved frame by frame in three passes (in time order, in reverse, and
+  in time order with every two-branch chain of three hinges held on the joint-space branch of the bind pose), one pass
+  picked per frame by dynamic programming on the objective of the trajectory problem.
+- Two sources: SOMA BVH clips of BONES-SEED (`roto.datasets.soma`) and PARC clips on their block terrain
+  (`roto.datasets.parc`). roto holds no data of BONES-SEED: `roto prepare` builds the SOMA rig from the user's own
+  download.
+- One time rule for every source (`roto.datasets.timing`): a robot at the scale s plays a clip at 30 fps with its
+  durations times sqrt(s), so speeds scale by sqrt(s), accelerations stay, and the robot falls at g in flight.
+- Two robots: the AgiBot A3 Ultra T3.0 with closed fists and the Unitree G1 29-DoF of mjlab with its sphere hands,
+  each bound to the SOMA skin and to PARC's character.
+- The `roto` command: `prepare`, `one`, `run`, `parc` and `run_parc`.
+- The install with `uv sync` from the committed `uv.lock`; every command runs with `uv run`
+  ([docs/installation.md](docs/installation.md)).
+- The Python API: `roto.load_robot`, `roto.ROBOTS`, `roto.Robot`, `roto.Source`, `roto.Clip`, `roto.Problem`,
+  `roto.build_problem`, `roto.problem_from_source`, `roto.SqpConfig`, `roto.solve`, `roto.Solver`,
+  `roto.solve_clip`, and `load_clip` in each reader of `roto.datasets`.
+- The QA record of every solved clip, and in every output the md5 of the robot asset files and of the input files of
+  its reader (the SOMA rig, `parc_targets.npz`).
+- `tools/`: the builds of the files of a robot directory, among them `tools/build_colliders.py`, the collider of every
+  robot body from its visual meshes, and `tools/bind_robot.py`, the binder of the robot slots, with its pinned
+  environment `tools/bind_requirements.txt`.
+- `examples/`, `scripts/bench.py` and the documentation in `docs/`.
+- The Apache License 2.0 (`LICENSE`).
+
+[Unreleased]: https://github.com/qiayuanl/roto/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/qiayuanl/roto/releases/tag/v0.1.0
