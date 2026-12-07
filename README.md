@@ -2,8 +2,8 @@
 
 roto is a Python package for whole-trajectory motion retargeting of human motion onto MuJoCo humanoid robots. Its C++
 core, the extension module `roto._core`, holds the numeric kernels. The Python modules on it: `roto.kin` (kinematics
-helpers), `roto.hull` (the signed distance to a convex hull), `roto.collision` (the self-collision pairs of a robot)
-and `roto.ocp` (the HPIPM step QPs).
+helpers), `roto.hull` (the signed distance to a convex hull), `roto.collision` (the self-collision pairs of a robot),
+`roto.ground` (the static ground of a clip) and `roto.ocp` (the HPIPM step QPs).
 
 ## Install
 
