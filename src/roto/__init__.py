@@ -18,6 +18,7 @@ and the solver info, without the QA record and the npz. ``roto.load_robot`` take
 asset directory. Every reader of ``roto.datasets`` has ``load_clip(input, robot, ...)``.
 
 ``__all__`` re-exports ``roto.retarget`` on first use (PEP 562), so ``import roto.kin`` loads the core only.
+docs/development.md lists the package layers and their import rules.
 """
 from typing import TYPE_CHECKING
 

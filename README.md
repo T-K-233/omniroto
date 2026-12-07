@@ -13,8 +13,8 @@ terrain) are hard constraints that every SQP iterate holds. The outputs are trai
 | `unitree_g1` | Unitree G1 29-DoF of mjlab, sphere hands | yes | yes |
 
 A source needs its binding in the robot's asset directory: `soma_targets.npz` for SOMA BVH, `parc_targets.npz` for
-PARC. SOMA BVH also needs the SOMA rig of BONES-SEED, which `roto prepare` builds from your own BONES-SEED
-download ([Install](#install)).
+PARC ([docs/robots.md](docs/robots.md)). SOMA BVH also needs the SOMA rig of BONES-SEED, which `roto prepare` builds
+from your own BONES-SEED download ([Install](#install)).
 
 ## Install
 
@@ -35,7 +35,8 @@ uv sync --group prepare
 uv run roto prepare --bones-seed BONES_SEED_DIR
 ```
 
-roto runs from its source checkout, which holds the robot assets.
+roto runs from its source checkout, which holds the robot assets. [docs/installation.md](docs/installation.md) gives
+the pinned versions, the SOMA rig and the C++ core.
 
 ## Quickstart
 
@@ -77,7 +78,8 @@ print(record["frames"], record["iterations"], record["reason"])
 print(record["qa"])
 ```
 
-Run it as `uv run python examples/quickstart.py CLIP.bvh OUT.npz`. `examples/` holds one script per source.
+Run it as `uv run python examples/quickstart.py CLIP.bvh OUT.npz`. [docs/quickstart.md](docs/quickstart.md) explains
+each line; [examples/](examples/README.md) holds one script per source.
 
 ## Inputs
 
@@ -86,7 +88,8 @@ Run it as `uv run python examples/quickstart.py CLIP.bvh OUT.npz`. `examples/` h
 | SOMA BVH (BONES-SEED) | `one`, `run` | a BVH clip at 120 fps of the release tree `soma_uniform/bvh/` |
 | PARC | `parc`, `run_parc` | a PARC clip file (pkl) at 30 fps; `run_parc`: the release directory |
 
-The datasets come from their providers ([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md#data-not-included)).
+[docs/sources.md](docs/sources.md) gives the files and fields of each input. The datasets come from their providers
+([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md#data-not-included)).
 
 ## Command line
 
@@ -100,6 +103,7 @@ uv run roto run_parc --release RELEASE --out OUT --workers N
 
 `prepare` builds the SOMA rig once. `--robot` takes a robot name or an asset directory path. `run` and `run_parc`
 solve each clip in its own process.
+[docs/cli.md](docs/cli.md) gives every option.
 
 ## Output
 
@@ -115,6 +119,18 @@ Each solved clip is one npz:
 
 A robot at the scale s (its length over the human's) plays the clip with its durations times sqrt(s), so it falls at g
 in flight. A PARC clip adds its terrain. `run` and `run_parc` append one line per clip to `OUT/summary.jsonl`.
+[docs/output.md](docs/output.md) gives every field.
+
+## Documentation
+
+- [docs/installation.md](docs/installation.md): platform, pinned versions, the C++ core
+- [docs/quickstart.md](docs/quickstart.md): the quickstart line by line
+- [docs/sources.md](docs/sources.md): the input files of each source, and a source of your own
+- [docs/robots.md](docs/robots.md): the robots, their files, and adding a robot
+- [docs/cli.md](docs/cli.md): the `roto` command
+- [docs/output.md](docs/output.md): the npz, the solver info, the summary line, the QA record
+- [docs/formulation.md](docs/formulation.md): the cost, the hard constraints, the solver, the known limitations
+- [docs/development.md](docs/development.md): layout, tests, lint, docs build, tools
 
 ## Acknowledgements
 
