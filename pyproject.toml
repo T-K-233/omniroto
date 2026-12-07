@@ -33,6 +33,9 @@ Repository = "https://github.com/qiayuanl/roto"
 
 [dependency-groups]
 dev = ["pytest==9.2.0", "pytest-xdist==3.8.0", "ruff==0.17.6"]
+# roto.datasets.soma.prepare and the tools that build a SOMA rig (roto.datasets.soma.build_rig): one rig, the same
+# bytes
+prepare = ["py-soma-x==0.3.4", "torch==2.15.0", "warp-lang==1.20.0"]
 
 [build-system]
 # mujoco-core provides the MuJoCo headers and the libmujoco that roto._core links (CMakeLists.txt).
