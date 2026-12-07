@@ -1,0 +1,998 @@
+--- a/include/hpipm_d_ocp_qp_rows.h
++++ b/include/hpipm_d_ocp_qp_rows.h
+@@ -0,0 +1,62 @@
++/* Row structure of the general constraints and the dynamics of an OCP QP, for restricted products in the IPM.
++ *
++ * Part of hpipm-structured-rows.patch (roto). Same license as HPIPM (2-Clause BSD).
++ *
++ * The general constraints of stage ss are DCt^T [u; x], with DCt of size (nu+nx) x ng. When only some rows of DCt
++ * (some variables) hold nonzeros, the products with DCt can skip the other rows: every skipped term is an exact zero,
++ * fma(0, x, acc) = acc, and each computed entry keeps its kernel and its accumulation order, so the result has the
++ * bits of the full product. d_ocp_qp_rows_prepare scans DCt and BAbt once at the start of a solve; the passes then
++ * run on row ranges aligned to the row blocks of the full call. A BAbt of zeros and ones, at most two ones per row
++ * and per column (unit dynamics), gives products of at most two terms per entry, which d_ocp_qp_rows_babt_* add
++ * directly.
++ */
++
++#ifndef HPIPM_D_OCP_QP_ROWS_H_
++#define HPIPM_D_OCP_QP_ROWS_H_
++
++#include <blasfeo_common.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++struct d_ocp_qp;
++
++// row blocks of the passes: 12 rows for the fused syrk + potrf and the passes that feed it, GEMV_T and GEMV_NT; 8 rows
++// for GEMV_N (the block height of its kernel)
++#define HPIPM_ROWS_12 0
++#define HPIPM_ROWS_8 1
++
++// scan DCt and BAbt of every stage; the structure holds for this QP (its DCt array) until the next call in the thread
++void d_ocp_qp_rows_prepare(struct d_ocp_qp *qp);
++// rows [*r0, *r0 + m) of DCt+ss that hold every nonzero, aligned to the blocks of the pass, as a matrix of m rows; all
++// of DCt+ss for a QP not prepared or a stage without zero rows
++struct blasfeo_dmat d_ocp_qp_rows_dct(struct d_ocp_qp *qp, int ss, int blocks, int *r0);
++// the middle-stage factorisation step of OCP_QP_FACT_SOLVE_KKT_STEP from the scaled rows of DCt+ss to the fused
++// syrk + potrf, on the row range of the stage
++void d_ocp_qp_rows_fact(struct d_ocp_qp *qp, int ss, int nb, struct blasfeo_dvec *tmp_nbgM, struct blasfeo_dmat *AL,
++		struct blasfeo_dmat *L);
++// blasfeo_dsyrk_dpotrf_ln_mn (Haswell), all offsets zero, with the k of each kernel call cut to the terms its rows and
++// columns can hold: act[i] is 1 for a row nonzero in every term, 0 for a row whose terms past kr are exact zeros, 2 for
++// a zero row
++void d_ocp_qp_rows_syrk_potrf(int m, int n, int k, int kr, const unsigned char *act, struct blasfeo_dmat *sA,
++		struct blasfeo_dmat *sB, struct blasfeo_dmat *sC, struct blasfeo_dmat *sD);
++
++// The products of BLASFEO's GEMV_N, GEMV_T, GEMV_NT and TRMM_RLNN with the unit dynamics BAbt+ss, with the bits of
++// those calls (arguments as theirs, BAbt+ss at row and column 0): 1 when done, 0 when the caller must make the call
++int d_ocp_qp_rows_babt_gemv_n(struct d_ocp_qp *qp, int ss, double alpha, struct blasfeo_dvec *sx, int xi, double beta,
++		struct blasfeo_dvec *sy, int yi, struct blasfeo_dvec *sz, int zi);
++int d_ocp_qp_rows_babt_gemv_t(struct d_ocp_qp *qp, int ss, double alpha, struct blasfeo_dvec *sx, int xi, double beta,
++		struct blasfeo_dvec *sy, int yi, struct blasfeo_dvec *sz, int zi);
++int d_ocp_qp_rows_babt_gemv_nt(struct d_ocp_qp *qp, int ss, double alpha_n, double alpha_t, struct blasfeo_dvec *sx_n,
++		int xi_n, struct blasfeo_dvec *sx_t, int xi_t, double beta_n, double beta_t, struct blasfeo_dvec *sy_n, int yi_n,
++		struct blasfeo_dvec *sy_t, int yi_t, struct blasfeo_dvec *sz_n, int zi_n, struct blasfeo_dvec *sz_t, int zi_t);
++// AL = alpha BAbt+ss L[li:, lj:] (all nu+nx+1 rows of BAbt+ss, L lower triangular of nx[ss+1] rows)
++int d_ocp_qp_rows_babt_trmm(struct d_ocp_qp *qp, int ss, double alpha, struct blasfeo_dmat *L, int li, int lj,
++		struct blasfeo_dmat *AL);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif  // HPIPM_D_OCP_QP_ROWS_H_
+--- a/Makefile
++++ b/Makefile
+@@ -132,6 +132,7 @@
+ OBJS += ocp_qp/d_ocp_qp_sol.o
+ OBJS += ocp_qp/d_ocp_qp_res.o
+ OBJS += ocp_qp/d_ocp_qp_kkt.o
++OBJS += ocp_qp/d_ocp_qp_rows.o ocp_qp/d_ocp_qp_rows_syrk.o
+ OBJS += ocp_qp/d_ocp_qp_ipm.o
+ OBJS += ocp_qp/d_ocp_qp_utils.o
+ OBJS += ocp_qp/d_ocp_qp_red.o
+--- a/ocp_qp/d_ocp_qp_ipm.c
++++ b/ocp_qp/d_ocp_qp_ipm.c
+@@ -217,4 +217,6 @@
+ 
+ 
+ 
++#include <hpipm_d_ocp_qp_rows.h>
++#define HPIPM_ROWS
+ #include "x_ocp_qp_ipm.c"
+--- a/ocp_qp/d_ocp_qp_kkt.c
++++ b/ocp_qp/d_ocp_qp_kkt.c
+@@ -125,4 +125,6 @@
+ 
+ 
+ 
++#include <hpipm_d_ocp_qp_rows.h>
++#define HPIPM_ROWS
+ #include "x_ocp_qp_kkt.c"
+--- a/ocp_qp/d_ocp_qp_res.c
++++ b/ocp_qp/d_ocp_qp_res.c
+@@ -116,4 +116,6 @@
+ 
+ 
+ 
++#include <hpipm_d_ocp_qp_rows.h>
++#define HPIPM_ROWS
+ #include "x_ocp_qp_res.c"
+--- a/ocp_qp/d_ocp_qp_rows.c
++++ b/ocp_qp/d_ocp_qp_rows.c
+@@ -0,0 +1,403 @@
++/* Row structure of the general constraints of an OCP QP, for row-restricted products in the IPM.
++ *
++ * Part of hpipm-structured-rows.patch (roto). Same license as HPIPM (2-Clause BSD).
++ *
++ * A row of DCt+ss whose entries are all zero adds exact zeros to every product with DCt+ss: fma(0, x, acc) = acc for
++ * finite x. The restricted passes leave out such rows at both ends of DCt+ss. Their ranges are aligned to the row
++ * blocks of the full call, so every entry they compute takes the kernel and the accumulation order of the full call,
++ * and the results have the same bits. The fused syrk + potrf of a middle stage keeps all its rows and cuts the k of
++ * each kernel call instead (d_ocp_qp_rows_syrk.c).
++ *
++ * Unit dynamics: when every entry of BAbt+ss (its rows of u and x) is 0 or 1, with at most two ones in each row and
++ * in each column, every entry of a product with it sums at most two values. The kernels add the products into an
++ * accumulator that starts at +0 and is never -0, so the products with zeros leave it unchanged for finite inputs,
++ * and the two values sum to the same bits in either order. d_ocp_qp_rows_babt_* compute those products from the
++ * positions of the ones, with the kernels' final scaling (alpha times the sum, then fma with beta y). They return 0,
++ * and the caller makes the full call, for another BAbt, beta 0 or an input that is not finite.
++ */
++
++#include <math.h>
++#include <stdlib.h>
++
++#include <blasfeo_target.h>
++#include <blasfeo_common.h>
++#include <blasfeo_d_aux.h>
++#include <blasfeo_d_blas.h>
++
++#include <hpipm_d_ocp_qp_dim.h>
++#include <hpipm_d_ocp_qp.h>
++#include <hpipm_d_ocp_qp_rows.h>
++
++struct rows_stage
++	{
++	int full;    // 1: no zero row at either end of DCt (or no general constraint): the full products
++	int f0, f1;  // rows of the 12-row passes, [f0, f1)
++	int g0, g1;  // rows of the 8-row pass, [g0, g1)
++	int act;     // offset of the nu+nx+1 row flags of the fused syrk + potrf in rows.act
++	int unit;    // 1: BAbt is unit dynamics (stages before N)
++	int idx;     // offset of its positions of ones in rows.idx: 2 (nu+nx) per row, then 2 nx[ss+1] per column
++	};
++
++// the structure of the last QP prepared in this thread; it holds for the QP whose DCt array is rows.DCt
++static _Thread_local struct
++	{
++	struct blasfeo_dmat *DCt;
++	int N;
++	int cap_st, cap_act, cap_idx;
++	struct rows_stage *st;
++	unsigned char *act;
++	int *idx;
++	} rows;
++
++// *p grown to n entries of size bytes when its capacity *cap is less -> 0 when out of memory
++static int grow_one(void **p, int *cap, int n, size_t size)
++	{
++	if(n<=*cap)
++		return 1;
++	void *q = realloc(*p, n*size);
++	if(q==NULL)
++		return 0;
++	*p = q;
++	*cap = n;
++	return 1;
++	}
++
++static int grow(int nst, int nact, int nidx)
++	{
++	void *idx = rows.idx, *st = rows.st, *act = rows.act;
++	int ok = grow_one(&idx, &rows.cap_idx, nidx, sizeof(*rows.idx)) && grow_one(&st, &rows.cap_st, nst, sizeof(*rows.st))
++		&& grow_one(&act, &rows.cap_act, nact, 1);
++	rows.idx = idx;
++	rows.st = st;
++	rows.act = act;
++	return ok;
++	}
++
++// out[i] |= flag for every row i of the m x n matrix A with a nonzero entry
++static void mark_rows(int m, int n, struct blasfeo_dmat *A, unsigned char flag, unsigned char *out)
++	{
++	int ii, jj;
++	for(ii=0; ii<m; ii++)
++		for(jj=0; jj<n; jj++)
++			if(BLASFEO_DMATEL(A, ii, jj)!=0.0)
++				{
++				out[ii] |= flag;
++				break;
++				}
++	}
++
++static int min_int(int a, int b)
++	{
++	return a<b ? a : b;
++	}
++
++// BAbt+ss as unit dynamics: every entry of its first n rows (nu+nx; the last row holds b) 0 or 1, at most two ones in
++// each of those rows and in each of its m columns -> 1, with the column indices of the ones of each row in rc (2 n,
++// ascending, -1 past the last) and the row indices of the ones of each column in cr (2 m); 0 otherwise
++static int unit_babt(int n, int m, struct blasfeo_dmat *A, int *rc, int *cr)
++	{
++	int ii, jj;
++	for(ii=0; ii<2*n; ii++)
++		rc[ii] = -1;
++	for(jj=0; jj<2*m; jj++)
++		cr[jj] = -1;
++	for(ii=0; ii<n; ii++)
++		for(jj=0; jj<m; jj++)
++			{
++			double a = BLASFEO_DMATEL(A, ii, jj);
++			if(a==0.0)
++				continue;
++			if(a!=1.0 || rc[2*ii+1]>=0 || cr[2*jj+1]>=0)
++				return 0;
++			rc[2*ii+(rc[2*ii]>=0)] = jj;
++			cr[2*jj+(cr[2*jj]>=0)] = ii;
++			}
++	return 1;
++	}
++
++void d_ocp_qp_rows_prepare(struct d_ocp_qp *qp)
++	{
++	int N = qp->dim->N;
++	int *nu = qp->dim->nu;
++	int *nx = qp->dim->nx;
++	int *ng = qp->dim->ng;
++	int ss, ii, n, d0, d1, nact = 0, nidx = 0;
++	rows.DCt = NULL;
++	for(ss=0; ss<=N; ss++)
++		{
++		nact += nu[ss]+nx[ss]+1;
++		if(ss<N)
++			nidx += 2*(nu[ss]+nx[ss]+nx[ss+1]);
++		}
++	if(!grow(N+1, nact, nidx))
++		return;  // out of memory: every stage runs the full products
++	unsigned char *act = rows.act;
++	nidx = 0;
++	for(ss=0; ss<=N; ss++)
++		{
++		struct rows_stage *st = rows.st+ss;
++		n = nu[ss]+nx[ss];
++		st->act = act-rows.act;
++		st->idx = nidx;
++		st->unit = ss<N && unit_babt(n, nx[ss+1], qp->BAbt+ss, rows.idx+nidx, rows.idx+nidx+2*n);
++		if(ss<N)
++			nidx += 2*(n+nx[ss+1]);
++		for(ii=0; ii<=n; ii++)
++			act[ii] = 0;
++		mark_rows(n, ng[ss], qp->DCt+ss, 1, act);
++		if(ss<N)
++			mark_rows(n, nx[ss+1], qp->BAbt+ss, 2, act);
++		for(d0=0; d0<n && !(act[d0]&1); d0++)
++			;
++		for(d1=n; d1>d0 && !(act[d1-1]&1); d1--)
++			;
++		st->full = ng[ss]==0 || d0==d1 || (d0==0 && d1==n);
++		st->f0 = st->full ? 0 : d0/12*12;
++		st->f1 = st->full ? n : min_int((d1+11)/12*12, n);
++		st->g0 = st->full ? 0 : d0/8*8;
++		st->g1 = st->full ? n : min_int((d1+7)/8*8, n);
++		// row flags of the fused syrk + potrf: 1 a row of DCt with a nonzero, 0 a zero row of DCt (its terms past the
++		// nx[ss+1] columns of BAbt are zeros), 2 a zero row of DCt and of BAbt; row n, the gradient, is 1
++		for(ii=0; ii<n; ii++)
++			act[ii] = act[ii]&1 ? 1 : act[ii]&2 ? 0 : 2;
++		act[n] = 1;
++		act += n+1;
++		}
++	rows.DCt = qp->DCt;
++	rows.N = N;
++	}
++
++static struct rows_stage *stage(struct d_ocp_qp *qp, int ss)
++	{
++	if(qp->DCt!=rows.DCt || qp->dim->N!=rows.N || rows.st[ss].full)
++		return NULL;
++	return rows.st+ss;
++	}
++
++// rows [r0, r0 + m) of the panel-major A, r0 a multiple of the panel height 4
++static struct blasfeo_dmat sub(struct blasfeo_dmat *A, int r0, int m)
++	{
++	struct blasfeo_dmat s = *A;
++	s.pA = A->pA+r0*A->cn;
++	s.m = m;
++	s.use_dA = 0;
++	return s;
++	}
++
++struct blasfeo_dmat d_ocp_qp_rows_dct(struct d_ocp_qp *qp, int ss, int blocks, int *r0)
++	{
++	struct rows_stage *st = stage(qp, ss);
++	*r0 = 0;
++	if(st==NULL)
++		return qp->DCt[ss];
++	*r0 = blocks==HPIPM_ROWS_8 ? st->g0 : st->f0;
++	return sub(qp->DCt+ss, *r0, (blocks==HPIPM_ROWS_8 ? st->g1 : st->f1)-*r0);
++	}
++
++void d_ocp_qp_rows_fact(struct d_ocp_qp *qp, int ss, int nb, struct blasfeo_dvec *tmp_nbgM, struct blasfeo_dmat *AL,
++		struct blasfeo_dmat *L)
++	{
++	int n = qp->dim->nu[ss]+qp->dim->nx[ss];
++	int nx1 = qp->dim->nx[ss+1];
++	int ng = qp->dim->ng[ss];
++	struct blasfeo_dmat *DCt = qp->DCt+ss;
++	struct rows_stage *st = stage(qp, ss);
++	if(st==NULL)
++		{
++		blasfeo_dgemm_nd(n, ng, 1.0, DCt, 0, 0, tmp_nbgM+0, nb, 0.0, AL+0, 0, nx1, AL+0, 0, nx1);
++		blasfeo_drowin(ng, 1.0, tmp_nbgM+1, nb, AL+0, n, nx1);
++		blasfeo_dgecp(n, nx1, AL+0, 0, 0, AL+1, 0, 0);
++		blasfeo_dgecp(n, ng, DCt, 0, 0, AL+1, 0, nx1);
++		blasfeo_dsyrk_dpotrf_ln_mn(n+1, n, nx1+ng, AL+0, 0, 0, AL+1, 0, 0, L, 0, 0, L, 0, 0);
++		return;
++		}
++	// A kernel call with the full k reads the constraint columns of its rows of AL+0 and AL+1. Those rows lie in the
++	// row range or in the last 12-row block, which holds the gradient row n; both are written here. Every other kernel
++	// call stops at the nx1 columns that all rows hold.
++	int f0 = st->f0, m = st->f1-st->f0, t0 = n/12*12;
++	struct blasfeo_dmat D = sub(DCt, f0, m), A0 = sub(AL+0, f0, m), A1 = sub(AL+1, f0, m);
++	blasfeo_dgemm_nd(m, ng, 1.0, &D, 0, 0, tmp_nbgM+0, nb, 0.0, &A0, 0, nx1, &A0, 0, nx1);
++	if(t0>=st->f1 && t0<n)
++		{
++		struct blasfeo_dmat tD = sub(DCt, t0, n-t0), tA0 = sub(AL+0, t0, n-t0), tA1 = sub(AL+1, t0, n-t0);
++		blasfeo_dgemm_nd(n-t0, ng, 1.0, &tD, 0, 0, tmp_nbgM+0, nb, 0.0, &tA0, 0, nx1, &tA0, 0, nx1);
++		blasfeo_dgecp(n-t0, ng, &tD, 0, 0, &tA1, 0, nx1);
++		}
++	blasfeo_drowin(ng, 1.0, tmp_nbgM+1, nb, AL+0, n, nx1);
++	blasfeo_dgecp(n, nx1, AL+0, 0, 0, AL+1, 0, 0);
++	blasfeo_dgecp(m, ng, &D, 0, 0, &A1, 0, nx1);
++	d_ocp_qp_rows_syrk_potrf(n+1, n, nx1+ng, nx1, rows.act+st->act, AL+0, AL+1, L, L);
++	}
++
++// ---------------------------------------------------------------------------------------------- unit dynamics
++
++static struct rows_stage *unit_stage(struct d_ocp_qp *qp, int ss)
++	{
++	if(qp->DCt!=rows.DCt || qp->dim->N!=rows.N || ss>=rows.N || !rows.st[ss].unit)
++		return NULL;
++	return rows.st+ss;
++	}
++
++static int all_finite(int n, const double *x)
++	{
++	int ii;
++	for(ii=0; ii<n; ii++)
++		if(!isfinite(x[ii]))
++			return 0;
++	return 1;
++	}
++
++// The sum of the entries of x at the (at most two) indices of one row or column of BAbt, as the kernels form it: an
++// accumulator from +0, every product with a one exact and every product with a zero an exact zero.
++__attribute__((optimize("fp-contract=off")))
++static double unit_sum(const int *k, const double *x)
++	{
++	double acc = 0.0;
++	if(k[0]>=0)
++		acc = acc+x[k[0]];
++	if(k[1]>=0)
++		acc = acc+x[k[1]];
++	return acc;
++	}
++
++__attribute__((target("fma"), optimize("fp-contract=off")))
++int d_ocp_qp_rows_babt_gemv_n(struct d_ocp_qp *qp, int ss, double alpha, struct blasfeo_dvec *sx, int xi, double beta,
++		struct blasfeo_dvec *sy, int yi, struct blasfeo_dvec *sz, int zi)
++	{
++	struct rows_stage *st = unit_stage(qp, ss);
++	int n = qp->dim->nu[ss]+qp->dim->nx[ss];
++	int m = qp->dim->nx[ss+1];
++	double *x = sx->pa+xi, *y = sy->pa+yi, *z = sz->pa+zi;
++	if(st==NULL || beta==0.0 || !all_finite(m, x))
++		return 0;
++	const int *rc = rows.idx+st->idx;
++	int ii;
++	for(ii=0; ii<n; ii++)
++		z[ii] = fma(beta, y[ii], alpha*unit_sum(rc+2*ii, x));
++	return 1;
++	}
++
++__attribute__((target("fma"), optimize("fp-contract=off")))
++int d_ocp_qp_rows_babt_gemv_t(struct d_ocp_qp *qp, int ss, double alpha, struct blasfeo_dvec *sx, int xi, double beta,
++		struct blasfeo_dvec *sy, int yi, struct blasfeo_dvec *sz, int zi)
++	{
++	struct rows_stage *st = unit_stage(qp, ss);
++	int n = qp->dim->nu[ss]+qp->dim->nx[ss];
++	int m = qp->dim->nx[ss+1];
++	double *x = sx->pa+xi, *y = sy->pa+yi, *z = sz->pa+zi;
++	if(st==NULL || beta==0.0 || !all_finite(n, x))
++		return 0;
++	const int *cr = rows.idx+st->idx+2*n;
++	int jj;
++	for(jj=0; jj<m; jj++)
++		z[jj] = fma(beta, y[jj], alpha*unit_sum(cr+2*jj, x));
++	return 1;
++	}
++
++__attribute__((target("fma"), optimize("fp-contract=off")))
++int d_ocp_qp_rows_babt_gemv_nt(struct d_ocp_qp *qp, int ss, double alpha_n, double alpha_t, struct blasfeo_dvec *sx_n,
++		int xi_n, struct blasfeo_dvec *sx_t, int xi_t, double beta_n, double beta_t, struct blasfeo_dvec *sy_n, int yi_n,
++		struct blasfeo_dvec *sy_t, int yi_t, struct blasfeo_dvec *sz_n, int zi_n, struct blasfeo_dvec *sz_t, int zi_t)
++	{
++	struct rows_stage *st = unit_stage(qp, ss);
++	int n = qp->dim->nu[ss]+qp->dim->nx[ss];
++	int m = qp->dim->nx[ss+1];
++	double *x_n = sx_n->pa+xi_n, *x_t = sx_t->pa+xi_t, *y_n = sy_n->pa+yi_n, *y_t = sy_t->pa+yi_t;
++	double *z_n = sz_n->pa+zi_n, *z_t = sz_t->pa+zi_t;
++	if(st==NULL || beta_n==0.0 || beta_t==0.0 || !all_finite(m, x_n) || !all_finite(n, x_t))
++		return 0;
++	int ii, jj;
++	// The n part starts from z = beta_n y_n and adds one product per column, in column order, into z itself (not
++	// into a +0 accumulator); a product with a zero entry, or with a padding column of the last kernel call, turns
++	// a z of -0 into +0, so a row whose z starts at -0 takes the full call.
++	for(ii=0; ii<n; ii++)
++		{
++		double z = beta_n*y_n[ii];
++		if(z==0.0 && signbit(z))
++			return 0;
++		}
++	const int *rc = rows.idx+st->idx, *cr = rc+2*n;
++	// transposed part first: it reads x_t, which the call may not alias with z_n
++	for(jj=0; jj<m; jj++)
++		z_t[jj] = fma(beta_t, y_t[jj], alpha_t*unit_sum(cr+2*jj, x_t));
++	for(ii=0; ii<n; ii++)
++		{
++		const int *k = rc+2*ii;
++		double z = beta_n*y_n[ii];
++		if(k[0]>=0)
++			z = fma(1.0, alpha_n*x_n[k[0]], z);
++		if(k[1]>=0)
++			z = fma(1.0, alpha_n*x_n[k[1]], z);
++		z_n[ii] = z;
++		}
++	return 1;
++	}
++
++__attribute__((optimize("fp-contract=off")))
++int d_ocp_qp_rows_babt_trmm(struct d_ocp_qp *qp, int ss, double alpha, struct blasfeo_dmat *L, int li, int lj,
++		struct blasfeo_dmat *AL)
++	{
++	struct rows_stage *st = unit_stage(qp, ss);
++	int n = qp->dim->nu[ss]+qp->dim->nx[ss];
++	int m = qp->dim->nx[ss+1];
++	if(st==NULL || alpha!=1.0)
++		return 0;
++	// the rows of the last row block of the full call, which holds the row of b, through the full call's kernel
++	int mm = n+1;
++	int i0 = mm%12==0 ? mm-12 : mm/12*12;
++	if(i0<0)
++		i0 = 0;
++	struct blasfeo_dmat B = sub(qp->BAbt+ss, i0, mm-i0), D = sub(AL, i0, mm-i0);
++	blasfeo_dtrmm_rlnn(mm-i0, m, alpha, L, li, lj, &B, 0, 0, &D, 0, 0);
++	// Every other row from its (at most two) ones: entry (i, c) sums L[k, c] over its columns k >= c. A row of L is
++	// read on all of its lower part; one read by no row here is checked on its own, as a non-finite entry of L turns
++	// every product with a zero of BAbt into NaN.
++	const int *rc = rows.idx+st->idx, *cr = rc+2*n;
++	int bad = 0;
++	int i, c, k;
++	for(i=0; i<i0; i++)
++		{
++		// the ones of row i at columns k0 < k1 (-1: none): columns [0, k0] sum two rows of L, (k0, k1] one, the rest
++		// none; row i of AL and row li + k of L step by 4 per column (panel-major)
++		int k0 = rc[2*i], k1 = rc[2*i+1];
++		double *a = AL->pA+(i&~3)*AL->cn+(i&3);
++		const double *s0 = k0<0 ? NULL : L->pA+((li+k0)&~3)*L->cn+((li+k0)&3)+4*lj;
++		const double *s1 = k1<0 ? NULL : L->pA+((li+k1)&~3)*L->cn+((li+k1)&3)+4*lj;
++		c = 0;
++		if(k1>=0)
++			{
++			for(; c<=k0; c++)
++				{
++				double v0 = s0[4*c], v1 = s1[4*c];
++				bad |= !isfinite(v0) | !isfinite(v1);
++				a[4*c] = (0.0+v0)+v1;
++				}
++			for(; c<=k1; c++)
++				{
++				double v1 = s1[4*c];
++				bad |= !isfinite(v1);
++				a[4*c] = 0.0+v1;
++				}
++			}
++		else if(k0>=0)
++			{
++			for(; c<=k0; c++)
++				{
++				double v0 = s0[4*c];
++				bad |= !isfinite(v0);
++				a[4*c] = 0.0+v0;
++				}
++			}
++		for(; c<m; c++)
++			a[4*c] = 0.0;
++		}
++	// row k of L is read by the rows of the ones of column k of BAbt
++	for(k=0; k<m; k++)
++		if(!((cr[2*k]>=0 && cr[2*k]<i0) || (cr[2*k+1]>=0 && cr[2*k+1]<i0)))
++			for(c=0; c<=k; c++)
++				bad |= !isfinite(BLASFEO_DMATEL(L, li+k, lj+c));
++	if(bad)
++		return 0;   // the caller's full call writes every row
++	AL->use_dA = 0;
++	return 1;
++	}
+--- a/ocp_qp/d_ocp_qp_rows_syrk.c
++++ b/ocp_qp/d_ocp_qp_rows_syrk.c
+@@ -0,0 +1,192 @@
++/* d_ocp_qp_rows_syrk_potrf: blasfeo_dsyrk_dpotrf_ln_mn with the k of each kernel call cut to its rows and columns.
++ *
++ * Part of hpipm-structured-rows.patch (roto). The body is the TARGET_X64_INTEL_HASWELL branch of
++ * blasfeo_hp_dsyrk_dpotrf_ln_mn in BLASFEO 0.1.4.3 (blasfeo_hp_pm/d_lapack_lib4.c, 2-Clause BSD, Copyright (C) 2019
++ * by Gianluca Frison), without the row and column offsets (zero here) and with the first argument k of every
++ * kernel call replaced by KP(rows, columns) of its block.
++ *
++ * A kernel call of block (rows R, columns C) adds the terms 0..k-1 of A[R] B[C]^T. KP gives:
++ *   0   when every row of R or every column of C is a zero row (act 2): every term is an exact zero;
++ *   k   when R and C both hold a row with constraint terms (act 1);
++ *   kr  otherwise: every term past kr is an exact zero.
++ * The terms left out are trailing exact zeros, so every entry keeps its accumulation chain and its bits.
++ */
++
++#include <blasfeo.h>
++#include <blasfeo_d_kernel.h>
++
++#include <hpipm_d_ocp_qp_rows.h>
++
++static int rows_kp(const unsigned char *act, int lim, int r0, int h, int c0, int w, int k, int kr)
++	{
++	int ra = 0, ca = 0, rl = 0, cl = 0, ii;
++	for(ii=r0; ii<r0+h && ii<lim; ii++)
++		{
++		ra |= act[ii]==1;
++		rl |= act[ii]!=2;
++		}
++	for(ii=c0; ii<c0+w && ii<lim; ii++)
++		{
++		ca |= act[ii]==1;
++		cl |= act[ii]!=2;
++		}
++	return !(rl && cl) ? 0 : (ra && ca) ? k : kr;
++	}
++
++#define KP(r0, h, c0, w) rows_kp(act, m, (r0), (h), (c0), (w), k, kr)
++
++void d_ocp_qp_rows_syrk_potrf(int m, int n, int k, int kr, const unsigned char *act, struct blasfeo_dmat *sA, struct blasfeo_dmat *sB, struct blasfeo_dmat *sC, struct blasfeo_dmat *sD)
++	{
++
++	if(m<=0 || n<=0)
++		return;
++
++	const int ps = 4;
++
++	int sda = sA->cn;
++	int sdb = sB->cn;
++	int sdc = sC->cn;
++	int sdd = sD->cn;
++	double *pA = sA->pA;
++	double *pB = sB->pA;
++	double *pC = sC->pA;
++	double *pD = sD->pA;
++	double *dD = sD->dA;
++
++	sD->use_dA = 1;
++
++	int i, j, l;
++
++	i = 0;
++
++	for(; i<m-11; i+=12)
++		{
++		j = 0;
++		for(; j<i & j<n-3; j+=4)
++			{
++			kernel_dgemm_dtrsm_nt_rl_inv_12x4_lib4(KP(i, 12, j, 4), &pA[i*sda], sda, &pB[j*sdb], j, &pD[i*sdd], sdd, &pD[j*sdd], &pC[j*ps+i*sdc], sdc, &pD[j*ps+i*sdd], sdd, &pD[j*ps+j*sdd], &dD[j]);
++			}
++		if(j<n)
++			{
++			if(j<i) // dgemm
++				{
++				kernel_dgemm_dtrsm_nt_rl_inv_12x4_vs_lib4(KP(i, 12, j, 4), &pA[i*sda], sda, &pB[j*sdb], j, &pD[i*sdd], sdd, &pD[j*sdd], &pC[j*ps+i*sdc], sdc, &pD[j*ps+i*sdd], sdd, &pD[j*ps+j*sdd], &dD[j], m-i, n-j);
++				}
++			else // dsyrk
++				{
++				if(j<n-11)
++					{
++					kernel_dsyrk_dpotrf_nt_l_12x4_lib4(KP(i, 12, j, 4), &pA[i*sda], sda, &pB[j*sdb], j, &pD[i*sdd], sdd, &pD[j*sdd], &pC[j*ps+j*sdc], sdc, &pD[j*ps+j*sdd], sdd, &dD[j]);
++					kernel_dsyrk_dpotrf_nt_l_8x8_lib4(KP((i+4), 8, (j+4), 8), &pA[(i+4)*sda], sda, &pB[(j+4)*sdb], sdb, j+4, &pD[(i+4)*sdd], sdd, &pD[(j+4)*sdd], sdd, &pC[(j+4)*ps+(i+4)*sdc], sdc, &pD[(j+4)*ps+(i+4)*sdd], sdd, &dD[j+4]);
++					}
++				else
++					{
++					kernel_dsyrk_dpotrf_nt_l_12x4_vs_lib4(KP(i, 12, j, 4), &pA[i*sda], sda, &pB[j*sdb], j, &pD[i*sdd], sdd, &pD[j*sdd], &pC[j*ps+j*sdc], sdc, &pD[j*ps+j*sdd], sdd, &dD[j], m-i, n-j);
++					if(j<n-4)
++						{
++						if(j<n-8)
++							{
++							kernel_dsyrk_dpotrf_nt_l_8x8_vs_lib4(KP((i+4), 8, (j+4), 8), &pA[(i+4)*sda], sda, &pB[(j+4)*sdb], sdb, j+4, &pD[(i+4)*sdd], sdd, &pD[(j+4)*sdd], sdd, &pC[(j+4)*ps+(i+4)*sdc], sdc, &pD[(j+4)*ps+(i+4)*sdd], sdd, &dD[j+4], m-i-4, n-j-4);
++							}
++						else
++							{
++							kernel_dsyrk_dpotrf_nt_l_8x4_vs_lib4(KP((i+4), 8, (j+4), 4), &pA[(i+4)*sda], sda, &pB[(j+4)*sdb], j+4, &pD[(i+4)*sdd], sdd, &pD[(j+4)*sdd], &pC[(j+4)*ps+(i+4)*sdc], sdc, &pD[(j+4)*ps+(i+4)*sdd], sdd, &dD[j+4], m-i-4, n-j-4);
++							}
++						}
++					}
++				}
++			}
++		}
++	if(m>i)
++		{
++		if(m-i<=4)
++			{
++			goto left_4;
++			}
++		else if(m-i<=8)
++			{
++			goto left_8;
++			}
++		else
++			{
++			goto left_12;
++			}
++		}
++
++	// common return if i==m
++	return;
++
++	// clean up loops definitions
++
++	left_12:
++	j = 0;
++	for(; j<i & j<n; j+=4)
++		{
++		kernel_dgemm_dtrsm_nt_rl_inv_12x4_vs_lib4(KP(i, 12, j, 4), &pA[i*sda], sda, &pB[j*sdb], j, &pD[i*sdd], sdd, &pD[j*sdd], &pC[j*ps+i*sdc], sdc, &pD[j*ps+i*sdd], sdd, &pD[j*ps+j*sdd], &dD[j], m-i, n-j);
++		}
++	if(j<n)
++		{
++		kernel_dsyrk_dpotrf_nt_l_12x4_vs_lib4(KP(i, 12, j, 4), &pA[i*sda], sda, &pB[j*sdb], j, &pD[i*sdd], sdd, &pD[j*sdd], &pC[j*ps+j*sdc], sdc, &pD[j*ps+j*sdd], sdd, &dD[j], m-i, n-j);
++		if(j<n-4)
++			{
++			kernel_dsyrk_dpotrf_nt_l_8x4_vs_lib4(KP((i+4), 8, (j+4), 4), &pA[(i+4)*sda], sda, &pB[(j+4)*sdb], j+4, &pD[(i+4)*sdd], sdd, &pD[(j+4)*sdd], &pC[(j+4)*ps+(i+4)*sdc], sdc, &pD[(j+4)*ps+(i+4)*sdd], sdd, &dD[j+4], m-i-4, n-j-4);
++			if(j<n-8)
++				{
++				kernel_dsyrk_dpotrf_nt_l_4x4_vs_lib4(KP((i+8), 4, (j+8), 4), &pA[(i+8)*sda], &pB[(j+8)*sdb], j+8, &pD[(i+8)*sdd], &pD[(j+8)*sdd], &pC[(j+8)*ps+(i+8)*sdc], &pD[(j+8)*ps+(i+8)*sdd], &dD[j+8], m-i-8, n-j-8);
++				}
++			}
++		}
++	return;
++
++	left_8:
++	j = 0;
++	for(; j<i-8 & j<n-8; j+=12)
++		{
++		kernel_dgemm_dtrsm_nt_rl_inv_8x8l_vs_lib4(KP(i, 8, j, 8), &pA[i*sda], sda, &pB[j*sdb], sdb, j, &pD[i*sdd], sdd, &pD[j*sdd], sdd, &pC[j*ps+i*sdc], sdc, &pD[j*ps+i*sdd], sdd, &pD[j*ps+j*sdd], sdd, &dD[j], m-i, n-j);
++		kernel_dgemm_dtrsm_nt_rl_inv_8x8u_vs_lib4(KP(i, 8, (j+4), 8), &pA[i*sda], sda, &pB[(j+4)*sdb], sdb, (j+4), &pD[i*sdd], sdd, &pD[(j+4)*sdd], sdd, &pC[(j+4)*ps+i*sdc], sdc, &pD[(j+4)*ps+i*sdd], sdd, &pD[(j+4)*ps+(j+4)*sdd], sdd, &dD[(j+4)], m-i, n-(j+4));
++		}
++	if(j<i-3 & j<n-3)
++		{
++		kernel_dgemm_dtrsm_nt_rl_inv_8x8l_vs_lib4(KP(i, 8, j, 8), &pA[i*sda], sda, &pB[j*sdb], sdb, j, &pD[i*sdd], sdd, &pD[j*sdd], sdd, &pC[j*ps+i*sdc], sdc, &pD[j*ps+i*sdd], sdd, &pD[j*ps+j*sdd], sdd, &dD[j], m-i, n-j);
++		kernel_dgemm_dtrsm_nt_rl_inv_4x4_vs_lib4(KP(i, 4, (j+4), 4), &pA[i*sda], &pB[(j+4)*sdb], (j+4), &pD[i*sdd], &pD[(j+4)*sdd], &pC[(j+4)*ps+i*sdc], &pD[(j+4)*ps+i*sdd], &pD[(j+4)*ps+(j+4)*sdd], &dD[(j+4)], m-i, n-(j+4));
++		j += 8;
++		}
++	else if(j<i & j<n)
++		{
++		kernel_dgemm_dtrsm_nt_rl_inv_8x4_vs_lib4(KP(i, 8, j, 4), &pA[i*sda], sda, &pB[j*sdb], j, &pD[i*sdd], sdd, &pD[j*sdd], &pC[j*ps+i*sdc], sdc, &pD[j*ps+i*sdd], sdd, &pD[j*ps+j*sdd], &dD[j], m-i, n-j);
++		j += 4;
++		}
++	if(j<n)
++		{
++		kernel_dsyrk_dpotrf_nt_l_8x4_vs_lib4(KP(i, 8, j, 4), &pA[i*sda], sda, &pB[j*sdb], j, &pD[i*sdd], sdd, &pD[j*sdd], &pC[j*ps+j*sdc], sdc, &pD[j*ps+j*sdd], sdd, &dD[j], m-i, n-j);
++		if(j<n-4)
++			{
++			kernel_dsyrk_dpotrf_nt_l_4x4_vs_lib4(KP((i+4), 4, (j+4), 4), &pA[(i+4)*sda], &pB[(j+4)*sdb], j+4, &pD[(i+4)*sdd], &pD[(j+4)*sdd], &pC[(j+4)*ps+(i+4)*sdc], &pD[(j+4)*ps+(i+4)*sdd], &dD[j+4], m-i-4, n-j-4);
++			}
++		}
++	return;
++
++	left_4:
++	j = 0;
++	for(; j<i-8 & j<n-8; j+=12)
++		{
++		kernel_dgemm_dtrsm_nt_rl_inv_4x12_vs_lib4(KP(i, 4, j, 12), &pA[i*sda], &pB[j*sdb], sdb, j, &pD[i*sdd], &pD[j*sdd], sdd, &pC[j*ps+i*sdc], &pD[j*ps+i*sdd], &pD[j*ps+j*sdd], sdd, &dD[j], m-i, n-j);
++		}
++	if(j<i-4 & j<n-4)
++		{
++		kernel_dgemm_dtrsm_nt_rl_inv_4x8_vs_lib4(KP(i, 4, j, 8), &pA[i*sda], &pB[j*sdb], sdb, j, &pD[i*sdd], &pD[j*sdd], sdd, &pC[j*ps+i*sdc], &pD[j*ps+i*sdd], &pD[j*ps+j*sdd], sdd, &dD[j], m-i, n-j);
++		j += 8;
++		}
++	else if(j<i & j<n)
++		{
++		kernel_dgemm_dtrsm_nt_rl_inv_4x4_vs_lib4(KP(i, 4, j, 4), &pA[i*sda], &pB[j*sdb], j, &pD[i*sdd], &pD[j*sdd], &pC[j*ps+i*sdc], &pD[j*ps+i*sdd], &pD[j*ps+j*sdd], &dD[j], m-i, n-j);
++		j += 4;
++		}
++	if(j<n)
++		{
++		kernel_dsyrk_dpotrf_nt_l_4x4_vs_lib4(KP(i, 4, j, 4), &pA[i*sda], &pB[j*sdb], j, &pD[i*sdd], &pD[j*sdd], &pC[j*ps+j*sdc], &pD[j*ps+j*sdd], &dD[j], m-i, n-j);
++		}
++
++	return;
++
++	}
+--- a/ocp_qp/Makefile
++++ b/ocp_qp/Makefile
+@@ -48,6 +48,7 @@
+ OBJS += d_ocp_qp_sol.o
+ OBJS += d_ocp_qp_res.o
+ OBJS += d_ocp_qp_kkt.o
++OBJS += d_ocp_qp_rows.o d_ocp_qp_rows_syrk.o
+ OBJS += d_ocp_qp_ipm.o
+ OBJS += d_ocp_qp_utils.o
+ OBJS += d_ocp_qp_red.o
+--- a/ocp_qp/x_ocp_qp_ipm.c
++++ b/ocp_qp/x_ocp_qp_ipm.c
+@@ -33,6 +33,10 @@
+ *                                                                                                 *
+ **************************************************************************************************/
+
++// the hook of hpipm-structured-rows.patch (roto), a no-op without its row structure (single precision)
++#if !defined(HPIPM_ROWS)
++#define d_ocp_qp_rows_prepare(qp)
++#endif
+
+
+ hpipm_size_t OCP_QP_IPM_ARG_STRSIZE()
+@@ -2683,6 +2687,7 @@
+ 
+ void OCP_QP_IPM_SOLVE(struct OCP_QP *qp, struct OCP_QP_SOL *qp_sol, struct OCP_QP_IPM_ARG *arg, struct OCP_QP_IPM_WS *ws)
+ 	{
++	d_ocp_qp_rows_prepare(qp);
+ 
+ #if 0
+ 	OCP_QP_DIM_PRINT(qp->dim);
+@@ -3121,6 +3126,7 @@
+ 
+ void OCP_QP_IPM_PREDICT(struct OCP_QP *qp, struct OCP_QP_SOL *qp_sol, struct OCP_QP_IPM_ARG *arg, struct OCP_QP_IPM_WS *ws)
+ 	{
++	d_ocp_qp_rows_prepare(qp);
+ 
+ #if 0
+ 	OCP_QP_DIM_PRINT(qp->dim);
+@@ -3284,6 +3290,7 @@
+ // forward solution sensitivities
+ void OCP_QP_IPM_SENS_FRW(struct OCP_QP *qp, struct OCP_QP_SEED *seed, struct OCP_QP_SOL *sens, struct OCP_QP_IPM_ARG *arg, struct OCP_QP_IPM_WS *ws)
+ 	{
++	d_ocp_qp_rows_prepare(qp);
+ 
+ #if 0
+ 	OCP_QP_DIM_PRINT(qp->dim);
+@@ -3356,6 +3363,7 @@
+ // adjoint solution sensitivities
+ void OCP_QP_IPM_SENS_ADJ(struct OCP_QP *qp, struct OCP_QP_SEED *seed, struct OCP_QP_SOL *sens, struct OCP_QP_IPM_ARG *arg, struct OCP_QP_IPM_WS *ws)
+ 	{
++	d_ocp_qp_rows_prepare(qp);
+ 
+ #if 0
+ 	OCP_QP_DIM_PRINT(qp->dim);
+--- a/ocp_qp/x_ocp_qp_kkt.c
++++ b/ocp_qp/x_ocp_qp_kkt.c
+@@ -33,6 +33,15 @@
+ *                                                                                                 *
+ **************************************************************************************************/
+
++// the hooks of hpipm-structured-rows.patch (roto), the full products without its row structure (single precision)
++#if !defined(HPIPM_ROWS)
++#define d_ocp_qp_rows_dct(qp, ss, blocks, r0) (*(r0) = 0, (qp)->DCt[ss])
++#define d_ocp_qp_rows_babt_gemv_n(...) 0
++#define d_ocp_qp_rows_babt_gemv_t(...) 0
++#define d_ocp_qp_rows_babt_trmm(...) 0
++#endif
++// CALL uses the macro's sD (the rows of DCt+ss with its nonzeros) and r0 (their first row); x_ocp_qp_res.c has the same macro
++#define ROWS_DCT(qp, ss, blocks, CALL) {int r0; struct STRMAT sD = d_ocp_qp_rows_dct(qp, ss, blocks, &r0); CALL;}
+
+
+ // backward Riccati recursion
+@@ -923,6 +932,7 @@
+ 			{
+ 			ss = N-nn-1;
+ 			ROWIN(nx[ss+1], 1.0, res_b+ss, 0, BAbt+ss, nu[ss]+nx[ss], 0);
++			if(!d_ocp_qp_rows_babt_trmm(qp, ss, 1.0, L+ss+1, nu[ss+1], nu[ss+1], AL))
+ 			TRMM_RLNN(nu[ss]+nx[ss]+1, nx[ss+1], 1.0, L+ss+1, nu[ss+1], nu[ss+1], BAbt+ss, 0, 0, AL, 0, 0);
+ 			ROWEX(nx[ss+1], 1.0, AL, nu[ss]+nx[ss], 0, tmp_nuxM, 0);
+ 			TRMV_LNN(nx[ss+1], L+ss+1, nu[ss+1], nu[ss+1], tmp_nuxM, 0, Pb+ss, 0);
+@@ -952,11 +962,15 @@
+ 				}
+ 			if(ng[ss]>0)
+ 				{
++#if defined(HPIPM_ROWS)
++				d_ocp_qp_rows_fact(qp, ss, nb[ss], tmp_nbgM, AL, L+ss);
++#else
+ 				GEMM_R_DIAG(nu[ss]+nx[ss], ng[ss], 1.0, DCt+ss, 0, 0, tmp_nbgM+0, nb[ss], 0.0, AL+0, 0, nx[ss+1], AL+0, 0, nx[ss+1]);
+ 				ROWIN(ng[ss], 1.0, tmp_nbgM+1, nb[ss], AL+0, nu[ss]+nx[ss], nx[ss+1]);
+ 				GECP(nu[ss]+nx[ss], nx[ss+1], AL+0, 0, 0, AL+1, 0, 0);
+ 				GECP(nu[ss]+nx[ss], ng[ss], DCt+ss, 0, 0, AL+1, 0, nx[ss+1]);
+ 				SYRK_POTRF_LN_MN(nu[ss]+nx[ss]+1, nu[ss]+nx[ss], nx[ss+1]+ng[ss], AL+0, 0, 0, AL+1, 0, 0, L+ss, 0, 0, L+ss, 0, 0);
++#endif
+ 				}
+ 			else
+ 				{
+@@ -974,6 +988,7 @@
+ 		ROWEX(nx[ss+1], 1.0, L+ss+1, nu[ss+1]+nx[ss+1], nu[ss+1], tmp_nuxM, 0);
+ 		VECCP(nx[ss+1], tmp_nuxM, 0, l+ss+1, nu[ss+1]); // TODO remove tmp_nuxM and use l instead !!!!!
+ 		TRSV_LTN(nu[ss]+nx[ss], L+ss, 0, 0, dux+ss, 0, dux+ss, 0);
++		if(!d_ocp_qp_rows_babt_gemv_t(qp, ss, 1.0, dux+ss, 0, 1.0, res_b+ss, 0, dux+ss+1, nu[ss+1]))
+ 		GEMV_T(nu[ss]+nx[ss], nx[ss+1], 1.0, BAbt+ss, 0, 0, dux+ss, 0, 1.0, res_b+ss, 0, dux+ss+1, nu[ss+1]);
+ 		if(arg->comp_dual_sol_eq)
+ 			{
+@@ -990,6 +1005,7 @@
+ 			ROWEX(nx[ss+1], 1.0, L+ss+1, nu[ss+1]+nx[ss+1], nu[ss+1], tmp_nuxM, 0);
+ 			VECCP(nx[ss+1], tmp_nuxM, 0, l+ss+1, nu[ss+1]); // TODO remove tmp_nuxM and use l instead !!!!!
+ 			TRSV_LTN_MN(nu[ss]+nx[ss], nu[ss], L+ss, 0, 0, dux+ss, 0, dux+ss, 0);
++			if(!d_ocp_qp_rows_babt_gemv_t(qp, ss, 1.0, dux+ss, 0, 1.0, res_b+ss, 0, dux+ss+1, nu[ss+1]))
+ 			GEMV_T(nu[ss]+nx[ss], nx[ss+1], 1.0, BAbt+ss, 0, 0, dux+ss, 0, 1.0, res_b+ss, 0, dux+(ss+1), nu[ss+1]);
+ 			if(arg->comp_dual_sol_eq)
+ 				{
+@@ -1176,7 +1192,7 @@
+ 	for(ss=0; ss<=N; ss++)
+ 		VECEX_SP(nb[ss], 1.0, idxb[ss], dux+ss, 0, dt+ss, 0);
+ 	for(ss=0; ss<=N; ss++)
+-		GEMV_T(nu[ss]+nx[ss], ng[ss], 1.0, DCt+ss, 0, 0, dux+ss, 0, 0.0, dt+ss, nb[ss], dt+ss, nb[ss]);
++		ROWS_DCT(qp, ss, HPIPM_ROWS_12, GEMV_T(sD.m, ng[ss], 1.0, &sD, 0, 0, dux+ss, r0, 0.0, dt+ss, nb[ss], dt+ss, nb[ss]));
+ 	
+ 	for(ss=0; ss<=N; ss++)
+ 		{
+@@ -1299,7 +1315,7 @@
+ 			BLASFEO_VECEL(tmp_nbgM+0, nb[ss]+ii) = tmp;
+ 			}
+ 		GEMM_R_DIAG(nu[ss]+nx[ss], ng[ss], 1.0, DCt+ss, 0, 0, tmp_nbgM+0, nb[ss], 0.0, lq0, 0, 2*nu[ss]+2*nx[ss], lq0, 0, 2*nu[ss]+2*nx[ss]);
+-		GEMV_N(nu[ss]+nx[ss], ng[ss], 1.0, DCt+ss, 0, 0, tmp_nbgM+1, nb[ss], 1.0, dux+ss, 0, dux+ss, 0);
++		ROWS_DCT(qp, ss, HPIPM_ROWS_8, GEMV_N(sD.m, ng[ss], 1.0, &sD, 0, 0, tmp_nbgM+1, nb[ss], 1.0, dux+ss, r0, dux+ss, r0));
+ 		}
+ 
+ 	if(ws->use_hess_fact[ss]==0)
+@@ -1375,7 +1391,7 @@
+ 				BLASFEO_VECEL(tmp_nbgM+0, nb[ss]+ii) = tmp;
+ 				}
+ 			GEMM_R_DIAG(nu[ss]+nx[ss], ng[ss], 1.0, DCt+ss, 0, 0, tmp_nbgM+0, nb[ss], 0.0, lq0, 0, 2*nu[ss]+2*nx[ss], lq0, 0, 2*nu[ss]+2*nx[ss]);
+-			GEMV_N(nu[ss]+nx[ss], ng[ss], 1.0, DCt+ss, 0, 0, tmp_nbgM+1, nb[ss], 1.0, dux+ss, 0, dux+ss, 0);
++			ROWS_DCT(qp, ss, HPIPM_ROWS_8, GEMV_N(sD.m, ng[ss], 1.0, &sD, 0, 0, tmp_nbgM+1, nb[ss], 1.0, dux+ss, r0, dux+ss, r0));
+ 			}
+ 
+ 		if(ws->use_hess_fact[ss]==0)
+@@ -1452,7 +1468,7 @@
+ 			BLASFEO_VECEL(tmp_nbgM+0, nb[ss]+ii) = tmp;
+ 			}
+ 		GEMM_R_DIAG(nu[ss]+nx[ss], ng[ss], 1.0, DCt+ss, 0, 0, tmp_nbgM+0, nb[ss], 0.0, lq0, 0, 2*nu[ss]+2*nx[ss], lq0, 0, 2*nu[ss]+2*nx[ss]);
+-		GEMV_N(nu[ss]+nx[ss], ng[ss], 1.0, DCt+ss, 0, 0, tmp_nbgM+1, nb[ss], 1.0, dux+ss, 0, dux+ss, 0);
++		ROWS_DCT(qp, ss, HPIPM_ROWS_8, GEMV_N(sD.m, ng[ss], 1.0, &sD, 0, 0, tmp_nbgM+1, nb[ss], 1.0, dux+ss, r0, dux+ss, r0));
+ 		}
+ 
+ 	if(ws->use_hess_fact[ss]==0)
+@@ -1517,7 +1533,7 @@
+ 	for(ss=0; ss<=N; ss++)
+ 		VECEX_SP(nb[ss], 1.0, idxb[ss], dux+ss, 0, dt+ss, 0);
+ 	for(ss=0; ss<=N; ss++)
+-		GEMV_T(nu[ss]+nx[ss], ng[ss], 1.0, DCt+ss, 0, 0, dux+ss, 0, 0.0, dt+ss, nb[ss], dt+ss, nb[ss]);
++		ROWS_DCT(qp, ss, HPIPM_ROWS_12, GEMV_T(sD.m, ng[ss], 1.0, &sD, 0, 0, dux+ss, r0, 0.0, dt+ss, nb[ss], dt+ss, nb[ss]));
+ 	
+ 	for(ss=0; ss<=N; ss++)
+ 		{
+@@ -1605,7 +1621,7 @@
+ //blasfeo_print_exp_tran_dvec(nu[ss]+nx[ss], dux+ss, 0);
+ 		if(ng[ss]>0)
+ 			{
+-			GEMV_N(nu[ss]+nx[ss], ng[ss], 1.0, DCt+ss, 0, 0, tmp_nbgM+1, nb[ss], 1.0, dux+ss, 0, dux+ss, 0);
++			ROWS_DCT(qp, ss, HPIPM_ROWS_8, GEMV_N(sD.m, ng[ss], 1.0, &sD, 0, 0, tmp_nbgM+1, nb[ss], 1.0, dux+ss, r0, dux+ss, r0));
+ 			}
+ //blasfeo_print_exp_tran_dvec(nu[ss]+nx[ss], dux+ss, 0);
+ 		TRSV_LNN_MN(nu[ss]+nx[ss], nu[ss], L+ss, 0, 0, dux+ss, 0, dux+ss, 0);
+@@ -1630,7 +1646,7 @@
+ 				}
+ 			if(ng[ss]>0)
+ 				{
+-				GEMV_N(nu[ss]+nx[ss], ng[ss], 1.0, DCt+ss, 0, 0, tmp_nbgM+1, nb[ss], 1.0, dux+ss, 0, dux+ss, 0);
++				ROWS_DCT(qp, ss, HPIPM_ROWS_8, GEMV_N(sD.m, ng[ss], 1.0, &sD, 0, 0, tmp_nbgM+1, nb[ss], 1.0, dux+ss, r0, dux+ss, r0));
+ 				}
+ 			if(ws->use_Pb)
+ 				{
+@@ -1642,6 +1658,7 @@
+ 				TRMV_LNN(nx[ss+1], L+ss+1, nu[ss+1], nu[ss+1], tmp_nuxM, 0, tmp_nuxM, 0);
+ 				AXPY(nx[ss+1], 1.0, dux+ss+1, nu[ss+1], tmp_nuxM, 0, tmp_nuxM, 0);
+ 				}
++			if(!d_ocp_qp_rows_babt_gemv_n(qp, ss, 1.0, tmp_nuxM, 0, 1.0, dux+ss, 0, dux+ss, 0))
+ 			GEMV_N(nu[ss]+nx[ss], nx[ss+1], 1.0, BAbt+ss, 0, 0, tmp_nuxM, 0, 1.0, dux+ss, 0, dux+ss, 0);
+ 			TRSV_LNN_MN(nu[ss]+nx[ss], nu[ss], L+ss, 0, 0, dux+ss, 0, dux+ss, 0);
+ 			}
+@@ -1664,7 +1681,7 @@
+ 			}
+ 		if(ng[ss]>0)
+ 			{
+-			GEMV_N(nu[ss]+nx[ss], ng[ss], 1.0, DCt+ss, 0, 0, tmp_nbgM+1, nb[ss], 1.0, dux+ss, 0, dux+ss, 0);
++			ROWS_DCT(qp, ss, HPIPM_ROWS_8, GEMV_N(sD.m, ng[ss], 1.0, &sD, 0, 0, tmp_nbgM+1, nb[ss], 1.0, dux+ss, r0, dux+ss, r0));
+ 			}
+ 		if(ws->use_Pb)
+ 			{
+@@ -1676,6 +1693,7 @@
+ 			TRMV_LNN(nx[ss+1], L+ss+1, nu[ss+1], nu[ss+1], tmp_nuxM, 0, tmp_nuxM, 0);
+ 			AXPY(nx[ss+1], 1.0, dux+ss+1, nu[ss+1], tmp_nuxM, 0, tmp_nuxM, 0);
+ 			}
++		if(!d_ocp_qp_rows_babt_gemv_n(qp, ss, 1.0, tmp_nuxM, 0, 1.0, dux+ss, 0, dux+ss, 0))
+ 		GEMV_N(nu[ss]+nx[ss], nx[ss+1], 1.0, BAbt+ss, 0, 0, tmp_nuxM, 0, 1.0, dux+ss, 0, dux+ss, 0);
+ 		TRSV_LNN(nu[ss]+nx[ss], L+ss, 0, 0, dux+ss, 0, dux+ss, 0);
+ 
+@@ -1691,6 +1709,7 @@
+ 		VECCP(nx[ss+1], dux+ss+1, nu[ss+1], l+ss+1, nu[ss+1]);
+ 		VECSC(nu[ss]+nx[ss], -1.0, dux+ss, 0);
+ 		TRSV_LTN(nu[ss]+nx[ss], L+ss, 0, 0, dux+ss, 0, dux+ss, 0);
++		if(!d_ocp_qp_rows_babt_gemv_t(qp, ss, 1.0, dux+ss, 0, 1.0, res_b+ss, 0, dux+ss+1, nu[ss+1]))
+ 		GEMV_T(nu[ss]+nx[ss], nx[ss+1], 1.0, BAbt+ss, 0, 0, dux+ss, 0, 1.0, res_b+ss, 0, dux+ss+1, nu[ss+1]);
+ 		if(arg->comp_dual_sol_eq)
+ 			{
+@@ -1710,6 +1729,7 @@
+ 			VECCP(nx[ss+1], dux+ss+1, nu[ss+1], l+ss+1, nu[ss+1]);
+ 			VECSC(nu[ss], -1.0, dux+ss, 0);
+ 			TRSV_LTN_MN(nu[ss]+nx[ss], nu[ss], L+ss, 0, 0, dux+ss, 0, dux+ss, 0);
++			if(!d_ocp_qp_rows_babt_gemv_t(qp, ss, 1.0, dux+ss, 0, 1.0, res_b+ss, 0, dux+ss+1, nu[ss+1]))
+ 			GEMV_T(nu[ss]+nx[ss], nx[ss+1], 1.0, BAbt+ss, 0, 0, dux+ss, 0, 1.0, res_b+ss, 0, dux+ss+1, nu[ss+1]);
+ 			if(arg->comp_dual_sol_eq)
+ 				{
+@@ -1753,7 +1773,7 @@
+ //blasfeo_print_exp_tran_dvec(nu[ss]+nx[ss], dux+ss, 0);
+ 		if(ng[ss]>0)
+ 			{
+-			GEMV_N(nu[ss]+nx[ss], ng[ss], 1.0, DCt+ss, 0, 0, tmp_nbgM+1, nb[ss], 1.0, dux+ss, 0, dux+ss, 0);
++			ROWS_DCT(qp, ss, HPIPM_ROWS_8, GEMV_N(sD.m, ng[ss], 1.0, &sD, 0, 0, tmp_nbgM+1, nb[ss], 1.0, dux+ss, r0, dux+ss, r0));
+ 			}
+ //blasfeo_print_dmat(nu[ss]+nx[ss], nu[ss], L+ss, 0, 0);
+ //blasfeo_print_exp_tran_dvec(nu[ss]+nx[ss], dux+ss, 0);
+@@ -1779,7 +1799,7 @@
+ 				}
+ 			if(ng[ss]>0)
+ 				{
+-				GEMV_N(nu[ss]+nx[ss], ng[ss], 1.0, DCt+ss, 0, 0, tmp_nbgM+1, nb[ss], 1.0, dux+ss, 0, dux+ss, 0);
++				ROWS_DCT(qp, ss, HPIPM_ROWS_8, GEMV_N(sD.m, ng[ss], 1.0, &sD, 0, 0, tmp_nbgM+1, nb[ss], 1.0, dux+ss, r0, dux+ss, r0));
+ 				}
+ 			if(ws->use_Pb)
+ 				{
+@@ -1815,7 +1835,7 @@
+ 			}
+ 		if(ng[ss]>0)
+ 			{
+-			GEMV_N(nu[ss]+nx[ss], ng[ss], 1.0, DCt+ss, 0, 0, tmp_nbgM+1, nb[ss], 1.0, dux+ss, 0, dux+ss, 0);
++			ROWS_DCT(qp, ss, HPIPM_ROWS_8, GEMV_N(sD.m, ng[ss], 1.0, &sD, 0, 0, tmp_nbgM+1, nb[ss], 1.0, dux+ss, r0, dux+ss, r0));
+ 			}
+ 		if(ws->use_Pb)
+ 			{
+@@ -1874,7 +1894,7 @@
+ 	for(ss=0; ss<=N; ss++)
+ 		VECEX_SP(nb[ss], 1.0, idxb[ss], dux+ss, 0, dt+ss, 0);
+ 	for(ss=0; ss<=N; ss++)
+-		GEMV_T(nu[ss]+nx[ss], ng[ss], 1.0, DCt+ss, 0, 0, dux+ss, 0, 0.0, dt+ss, nb[ss], dt+ss, nb[ss]);
++		ROWS_DCT(qp, ss, HPIPM_ROWS_12, GEMV_T(sD.m, ng[ss], 1.0, &sD, 0, 0, dux+ss, r0, 0.0, dt+ss, nb[ss], dt+ss, nb[ss]));
+ 
+ 	for(ss=0; ss<=N; ss++)
+ 		{
+--- a/ocp_qp/x_ocp_qp_res.c
++++ b/ocp_qp/x_ocp_qp_res.c
+@@ -33,6 +33,13 @@
+ *                                                                                                 *
+ **************************************************************************************************/
+
++// the hooks of hpipm-structured-rows.patch (roto), the full products without its row structure (single precision)
++#if !defined(HPIPM_ROWS)
++#define d_ocp_qp_rows_dct(qp, ss, blocks, r0) (*(r0) = 0, (qp)->DCt[ss])
++#define d_ocp_qp_rows_babt_gemv_nt(...) 0
++#endif
++// CALL uses the macro's sD (the rows of DCt+ss with its nonzeros) and r0 (their first row); x_ocp_qp_kkt.c has the same macro
++#define ROWS_DCT(qp, ss, blocks, CALL) {int r0; struct STRMAT sD = d_ocp_qp_rows_dct(qp, ss, blocks, &r0); CALL;}
+
+
+ hpipm_size_t OCP_QP_RES_MEMSIZE(struct OCP_QP_DIM *dim)
+@@ -459,7 +466,7 @@
+ 			// general
+ 			if(ng0>0)
+ 				{
+-				GEMV_NT(nu0+nx0, ng0, 1.0, 1.0, DCt+ii, 0, 0, tmp_nbgM+0, nb[ii], ux+ii, 0, 1.0, 0.0, res_g+ii, 0, tmp_nbgM+1, nb0, res_g+ii, 0, tmp_nbgM+1, nb0);
++				ROWS_DCT(qp, ii, HPIPM_ROWS_12, GEMV_NT(sD.m, ng0, 1.0, 1.0, &sD, 0, 0, tmp_nbgM+0, nb[ii], ux+ii, r0, 1.0, 0.0, res_g+ii, r0, tmp_nbgM+1, nb0, res_g+ii, r0, tmp_nbgM+1, nb0));
+ 				}
+ 
+ 			AXPY(nb0+ng0, -1.0, tmp_nbgM+1, 0, res_d+ii, 0, res_d+ii, 0);
+@@ -504,6 +511,7 @@
+ 
+ 			AXPY(nx1, -1.0, ux+(ii+1), nu1, b+ii, 0, res_b+ii, 0);
+ 
++			if(!d_ocp_qp_rows_babt_gemv_nt(qp, ii, 1.0, 1.0, pi+ii, 0, ux+ii, 0, 1.0, 1.0, res_g+ii, 0, res_b+ii, 0, res_g+ii, 0, res_b+ii, 0))
+ 			GEMV_NT(nu0+nx0, nx1, 1.0, 1.0, BAbt+ii, 0, 0, pi+ii, 0, ux+ii, 0, 1.0, 1.0, res_g+ii, 0, res_b+ii, 0, res_g+ii, 0, res_b+ii, 0);
+ 			*dual_gap -= DOT(nx1, b+ii, 0, pi+ii, 0);
+ 
+@@ -629,7 +637,7 @@
+ 			// general
+ 			if(ng0>0)
+ 				{
+-				GEMV_NT(nu0+nx0, ng0, 1.0, 1.0, DCt+ii, 0, 0, tmp_nbgM+0, nb[ii], ux+ii, 0, 1.0, 0.0, res_g+ii, 0, tmp_nbgM+1, nb0, res_g+ii, 0, tmp_nbgM+1, nb0);
++				ROWS_DCT(qp, ii, HPIPM_ROWS_12, GEMV_NT(sD.m, ng0, 1.0, 1.0, &sD, 0, 0, tmp_nbgM+0, nb[ii], ux+ii, r0, 1.0, 0.0, res_g+ii, r0, tmp_nbgM+1, nb0, res_g+ii, r0, tmp_nbgM+1, nb0));
+ 				}
+ 
+ 			AXPY(nb0+ng0, -1.0, tmp_nbgM+1, 0, res_d+ii, 0, res_d+ii, 0);

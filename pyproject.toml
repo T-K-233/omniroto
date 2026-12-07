@@ -1,0 +1,64 @@
+[project]
+name = "roto-motion"
+dynamic = ["version"]
+description = "Whole-trajectory motion retargeting of human motion onto MuJoCo robots"
+readme = "README.md"
+license = "Apache-2.0"
+# The license of roto (LICENSE), the third-party notices and the license texts of the code that roto._core links
+# statically and of the works roto derives from (THIRD_PARTY_NOTICES.md).
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md", "cpp/licenses/*.txt", "licenses/*.txt"]
+requires-python = "==3.14.*"
+keywords = ["motion retargeting", "trajectory optimization", "humanoid", "mujoco", "sqp"]
+classifiers = [
+    "Intended Audience :: Science/Research",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: C++",
+    "Topic :: Scientific/Engineering",
+    "Typing :: Typed",
+]
+# Exact pins: solutions are bit-for-bit reproducible with these versions on one CPU type. The C++ core (roto._core)
+# spells its arithmetic in the operation orders of this numpy (cpp/fp.hpp) and links the libmujoco of this mujoco-core.
+dependencies = [
+    "numpy==2.5.5",
+    "scipy==1.18.1",
+    "mujoco-core==4.0.1",
+]
+
+[project.urls]
+Homepage = "https://github.com/qiayuanl/roto"
+Repository = "https://github.com/qiayuanl/roto"
+
+[dependency-groups]
+dev = ["pytest==9.2.0", "pytest-xdist==3.8.0", "ruff==0.17.6"]
+
+[build-system]
+# mujoco-core provides the MuJoCo headers and the libmujoco that roto._core links (CMakeLists.txt).
+requires = ["scikit-build-core==1.1.2", "nanobind==2.15.0", "mujoco-core==4.0.1"]
+build-backend = "scikit_build_core.build"
+
+[tool.scikit-build]
+minimum-version = "build-system.requires"
+wheel.packages = ["src/roto"]
+
+[tool.uv]
+# uv sync and uv run build roto._core again when one of these files changes
+cache-keys = [{ file = "pyproject.toml" }, { file = "CMakeLists.txt" }, { file = "cpp/**/*" }]
+
+[[tool.dynamic-metadata]]
+provider = "scikit_build_core.metadata.regex"
+field = "version"
+input = "src/roto/__init__.py"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["tests"]
+addopts = "-rs"   # list every skipped test with its reason
+
+[tool.ruff]
+line-length = 120
+src = ["src", "tests"]   # first-party imports: roto and the test helpers (conftest)
+
+[tool.ruff.lint]
+select = ["E", "F", "I"]

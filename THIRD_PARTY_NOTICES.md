@@ -1,0 +1,32 @@
+# Third-party notices
+
+The repository holds files and data derived from the third-party works below, each under its own license. The roto
+code is licensed under the Apache License 2.0 (`LICENSE`).
+
+## Included in the repository
+
+| work | license | what roto holds | where |
+|---|---|---|---|
+| [NumPy](https://github.com/numpy/numpy) 2.5.5 | BSD-3-Clause (Copyright (c) 2005-2025, NumPy Developers) | the port of its pairwise summation (`pairwise_sum` of `numpy/_core/src/umath/loops_utils.h.src`) | `cpp/fp.hpp` (`row_sum`; license text in `licenses/numpy.txt`) |
+| [HPIPM](https://github.com/giaf/hpipm) 0.1.4 and [BLASFEO](https://github.com/giaf/blasfeo) 0.1.4.3 | BSD-2-Clause (Copyright (C) 2019 Gianluca Frison) | the patch of HPIPM: context lines of HPIPM files, new HPIPM files, and a function derived from `blasfeo_hp_dsyrk_dpotrf_ln_mn` of BLASFEO | `cpp/patches/hpipm-structured-rows.patch` (license texts in `cpp/licenses/HPIPM.txt` and `cpp/licenses/BLASFEO.txt`) |
+
+## Built into the C++ core at install
+
+The repository holds only the HPIPM patch (above) and the license text of each. The build of the C++ module
+`roto._core` links each statically, so a built module holds their code. A roto wheel carries this file and the
+license texts of `cpp/licenses/` and `licenses/` in its metadata (`license-files` of `pyproject.toml`).
+
+| work | license | use | license text |
+|---|---|---|---|
+| [BLASFEO](https://github.com/giaf/blasfeo) 0.1.4.3 | BSD-2-Clause (Copyright (C) 2019 Gianluca Frison) | the linear algebra of HPIPM | `cpp/licenses/BLASFEO.txt` |
+| [HPIPM](https://github.com/giaf/hpipm) 0.1.4, patched | BSD-2-Clause (Copyright (C) 2019 Gianluca Frison) | the QP solver of the SQP steps and of the warm start | `cpp/licenses/HPIPM.txt` |
+| [nanobind](https://github.com/wjakob/nanobind) 2.15.0 | BSD-3-Clause (Copyright (c) 2022 Wenzel Jakob) | the Python bindings of `roto._core` | `cpp/licenses/nanobind.txt` |
+| [robin-map](https://github.com/Tessil/robin-map), part of nanobind | MIT (Copyright (c) 2017 Thibaut Goetghebuer-Planchon) | the hash maps of nanobind | `cpp/licenses/robin-map.txt` |
+
+The build downloads the BLASFEO and HPIPM release tarballs, checks their SHA-256 and patches HPIPM with
+`cpp/patches/hpipm-structured-rows.patch`. nanobind comes from PyPI into the build environment.
+
+## Installed from PyPI
+
+numpy, scipy and MuJoCo (the mujoco-core package) install from PyPI under their own licenses. `roto._core` links the
+libmujoco of mujoco-core dynamically, so the module holds no MuJoCo code.
