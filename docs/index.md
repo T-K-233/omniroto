@@ -62,4 +62,5 @@ print(record["qa"])
 - [output.md](output.md): the npz, the solver info, the summary line, the QA record
 - [formulation.md](formulation.md): the cost, the hard constraints, the solver, the known limitations
 - [development.md](development.md): layout, tests, lint, docs build, tools
+- [gallery.md](gallery.md): the comparison gallery: the tools, their versions, the clips and the measures
 - [api.rst](api.rst): the API reference

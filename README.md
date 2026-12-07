@@ -1,5 +1,7 @@
 # roto
 
+[![roto and four other retargeters on the same clips, on the G1 and the A3](docs/_static/roto_gallery.webp)](docs/gallery.md)
+
 roto retargets human motion onto MuJoCo humanoid robots. It solves each clip as one trajectory optimization over the
 robot joint positions at every frame, with one sequential quadratic programming (SQP) solve over the whole clip.
 Joint ranges, the ranges of the MJCF's limited fixed tendons, joint velocity limits and the ground (the floor, or a PARC
@@ -131,6 +133,7 @@ in flight. A PARC clip adds its terrain. `run` and `run_parc` append one line pe
 - [docs/output.md](docs/output.md): the npz, the solver info, the summary line, the QA record
 - [docs/formulation.md](docs/formulation.md): the cost, the hard constraints, the solver, the known limitations
 - [docs/development.md](docs/development.md): layout, tests, lint, docs build, tools
+- [docs/gallery.md](docs/gallery.md): the comparison gallery: the tools, their versions, the clips and the measures
 - [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md): the checks of a change, the changes of a version
 
 ## Acknowledgements

@@ -13,4 +13,5 @@ roto documentation
    output
    formulation
    development
+   gallery
    api
