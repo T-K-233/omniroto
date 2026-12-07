@@ -2,19 +2,19 @@
 
 roto retargets human motion onto MuJoCo humanoid robots. It solves each clip as one trajectory optimization over the
 robot joint positions at every frame, with one sequential quadratic programming (SQP) solve over the whole clip.
-Joint ranges, the ranges of the MJCF's limited fixed tendons, joint velocity limits and the ground (the floor, or a
-terrain of boxes) are hard constraints that every SQP iterate holds. The outputs are training data for robot
-motion-tracking policies.
+Joint ranges, the ranges of the MJCF's limited fixed tendons, joint velocity limits and the ground (the floor, or a PARC
+terrain) are hard constraints that every SQP iterate holds. The outputs are training data for robot motion-tracking policies.
 
 ## Robots and sources
 
-| robot | model | SOMA BVH |
-|---|---|---|
-| `a3_ultra_t3d0` | AgiBot A3 Ultra T3.0, fingers in a closed fist | default |
-| `unitree_g1` | Unitree G1 29-DoF of mjlab, sphere hands | yes |
+| robot | model | SOMA BVH | PARC |
+|---|---|---|---|
+| `a3_ultra_t3d0` | AgiBot A3 Ultra T3.0, fingers in a closed fist | default | default |
+| `unitree_g1` | Unitree G1 29-DoF of mjlab, sphere hands | yes | yes |
 
-A source needs its binding in the robot's asset directory: `soma_targets.npz` for SOMA BVH. SOMA BVH also needs the
-SOMA rig of BONES-SEED, which `roto.datasets.soma.prepare` builds from your own BONES-SEED download ([Install](#install)).
+A source needs its binding in the robot's asset directory: `soma_targets.npz` for SOMA BVH, `parc_targets.npz` for
+PARC. SOMA BVH also needs the SOMA rig of BONES-SEED, which `roto.datasets.soma.prepare` builds from your own
+BONES-SEED download ([Install](#install)).
 
 ## Install
 
@@ -44,9 +44,10 @@ SQP over the whole clip, adds the QA record and writes the output npz.
 | source | reader | input |
 |---|---|---|
 | SOMA BVH (BONES-SEED) | `roto.datasets.soma` | a BVH clip at 120 fps of the release tree `soma_uniform/bvh/` |
+| PARC | `roto.datasets.parc` | a PARC clip file (pkl) at 30 fps |
 
 A robot at the scale s (its length over the human's) plays the clip with its durations times sqrt(s), so it falls at g
-in flight. The dataset comes from its provider ([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md#data-not-included)).
+in flight. The datasets come from their providers ([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md#data-not-included)).
 
 ## Acknowledgements
 
@@ -59,10 +60,11 @@ in flight. The dataset comes from its provider ([THIRD_PARTY_NOTICES.md](THIRD_P
   algebra, solves every QP. The C++ core links both and patches HPIPM.
 - [OCS2](https://github.com/leggedrobotics/ocs2): as in OCS2's SQP solver, each iteration solves one optimal-control
   QP with one stage per frame.
-- [mjlab](https://github.com/mujocolab/mjlab): the G1 model and meshes (commit 55182f0); the sphere hands are the
-  hand collider of the G1 in an unpublished fork of mjlab.
-- [MuJoCo](https://github.com/google-deepmind/mujoco), [nanobind](https://github.com/wjakob/nanobind) and the robot
-  descriptions of AgiBot and Unitree ([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
+- [mjlab](https://github.com/mujocolab/mjlab): the G1 model and meshes (commit 55182f0); the sphere hands
+  (`tools/build_hand_sphere.py`) are the hand collider of the G1 in an unpublished fork of mjlab.
+- [MuJoCo](https://github.com/google-deepmind/mujoco), [nanobind](https://github.com/wjakob/nanobind), the robot
+  descriptions of AgiBot and Unitree, and the dataset PARC
+  ([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
 - BONES-SEED: Training data includes Motion Data by Bones Studio ([https://bones.studio/](https://bones.studio/)).
   Use of the underlying dataset is subject to the BONES Motion Capture Dataset License Agreement.
   `roto.datasets.soma.prepare` builds the SOMA rig at the uniform SOMA shape of BONES-SEED from the user's own
@@ -71,5 +73,5 @@ in flight. The dataset comes from its provider ([THIRD_PARTY_NOTICES.md](THIRD_P
 ## License
 
 roto is licensed under the Apache License 2.0 ([LICENSE](LICENSE)). The robot descriptions, the SOMA test rig of
-SOMA-X and the parts ported from UMR and NumPy keep their upstream licenses;
+SOMA-X, the parts ported from UMR and NumPy and the PARC character constants keep their upstream licenses;
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) lists each.

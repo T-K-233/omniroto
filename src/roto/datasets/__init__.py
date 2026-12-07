@@ -2,4 +2,5 @@
 every source (``timing``).
 
     BONES-SEED (SOMA BVH)        soma
+    PARC                         parc
 """
