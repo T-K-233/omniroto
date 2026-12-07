@@ -13,8 +13,8 @@ terrain) are hard constraints that every SQP iterate holds. The outputs are trai
 | `unitree_g1` | Unitree G1 29-DoF of mjlab, sphere hands | yes | yes |
 
 A source needs its binding in the robot's asset directory: `soma_targets.npz` for SOMA BVH, `parc_targets.npz` for
-PARC. SOMA BVH also needs the SOMA rig of BONES-SEED, which `roto.datasets.soma.prepare` builds from your own
-BONES-SEED download ([Install](#install)).
+PARC. SOMA BVH also needs the SOMA rig of BONES-SEED, which `roto prepare` builds from your own BONES-SEED
+download ([Install](#install)).
 
 ## Install
 
@@ -23,39 +23,65 @@ Linux x86_64 with AVX2 and FMA, [uv](https://docs.astral.sh/uv/) and a C++ toolc
 ```
 git clone https://github.com/qiayuanl/roto && cd roto
 uv sync              # Python 3.14 environment; builds roto's C++ core
+uv run roto --help
 ```
 
-SOMA BVH clips need the SOMA rig, which `roto.datasets.soma.prepare` builds once from your own BONES-SEED download
-into `~/.cache/roto/soma_rig.npz`. Its group `prepare` (torch with its CUDA libraries, warp-lang and py-soma-x) adds
-about 6 GB:
+SOMA BVH clips need the SOMA rig, which `roto prepare` builds once from your own BONES-SEED download into
+`~/.cache/roto/soma_rig.npz`. Its group `prepare` (torch with its CUDA libraries, warp-lang and py-soma-x) adds about
+6 GB:
 
 ```
 uv sync --group prepare
-uv run python -c "from roto.datasets import soma; print(soma.prepare('BONES_SEED_DIR'))"
+uv run roto prepare --bones-seed BONES_SEED_DIR
 ```
 
 roto runs from its source checkout, which holds the robot assets.
 
 ## Inputs
 
-Each reader of `roto.datasets` has `load_clip(input, robot, ...)`. `roto.retarget.solve_clip` solves the clip with one
-SQP over the whole clip, adds the QA record and writes the output npz.
-
-| source | reader | input |
+| source | commands | input |
 |---|---|---|
-| SOMA BVH (BONES-SEED) | `roto.datasets.soma` | a BVH clip at 120 fps of the release tree `soma_uniform/bvh/` |
-| PARC | `roto.datasets.parc` | a PARC clip file (pkl) at 30 fps |
+| SOMA BVH (BONES-SEED) | `one`, `run` | a BVH clip at 120 fps of the release tree `soma_uniform/bvh/` |
+| PARC | `parc`, `run_parc` | a PARC clip file (pkl) at 30 fps; `run_parc`: the release directory |
+
+The datasets come from their providers ([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md#data-not-included)).
+
+## Command line
+
+```
+uv run roto prepare --bones-seed BONES_SEED_DIR
+uv run roto one CLIP.bvh OUT.npz
+uv run roto run --stems STEMS.txt --bvh-root BVH_ROOT --out OUT --workers N
+uv run roto parc CLIP.pkl OUT.npz
+uv run roto run_parc --release RELEASE --out OUT --workers N
+```
+
+`prepare` builds the SOMA rig once. `--robot` takes a robot name or an asset directory path. `run` and `run_parc`
+solve each clip in its own process.
+
+## Output
+
+Each solved clip is one npz:
+
+| field | content |
+|---|---|
+| `qpos` | float32 (T, nq): root position, root quaternion (w, x, y, z), the hinges in model order |
+| `fps` | 30.0 |
+| `joint_names` | the model joints, the free root joint first |
+| `stem` | the clip name |
+| `info` | JSON: the solver info, the QA record `qa`, and `versions` (git commit, md5 of the robot asset files and the SOMA rig) |
 
 A robot at the scale s (its length over the human's) plays the clip with its durations times sqrt(s), so it falls at g
-in flight. The datasets come from their providers ([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md#data-not-included)).
+in flight. A PARC clip adds its terrain. `run` and `run_parc` append one line per clip to `OUT/summary.jsonl`.
 
 ## Acknowledgements
 
-- [UMR](https://github.com/hanyang9/UMR): the humanoid slots come from UMR's correspondence pipeline, and the slot
-  normals use its transport of the robot T-pose normal. The humanoid bind poses come from UMR.
-- [NVIDIA SOMA-X](https://huggingface.co/nvidia/SOMA-X): `roto.datasets.soma.prepare` builds the SOMA rig with the
-  SOMA layer of py-soma-x on the SOMA-X assets; the test rig `tests/data/soma_rig.npz` is SOMA-X at the MHR mean
-  identity.
+- [UMR](https://github.com/hanyang9/UMR): the humanoid slots come from UMR's correspondence pipeline.
+  `tools/bind_robot.py` ports its surface correspondence network and its body-segment table of slot counts and
+  weights, and the slot normals use its transport of the robot T-pose normal. The humanoid bind poses come from UMR.
+  The shipped SOMA binding is the output of that port on the T-pose of the SOMA rig of `roto prepare`.
+- [NVIDIA SOMA-X](https://huggingface.co/nvidia/SOMA-X): `roto prepare` builds the SOMA rig with the SOMA layer of
+  py-soma-x on the SOMA-X assets; the test rig `tests/data/soma_rig.npz` is SOMA-X at the MHR mean identity.
 - [HPIPM](https://github.com/giaf/hpipm) and [BLASFEO](https://github.com/giaf/blasfeo): HPIPM, on BLASFEO's linear
   algebra, solves every QP. The C++ core links both and patches HPIPM.
 - [OCS2](https://github.com/leggedrobotics/ocs2): as in OCS2's SQP solver, each iteration solves one optimal-control
@@ -66,9 +92,9 @@ in flight. The datasets come from their providers ([THIRD_PARTY_NOTICES.md](THIR
   descriptions of AgiBot and Unitree, and the dataset PARC
   ([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
 - BONES-SEED: Training data includes Motion Data by Bones Studio ([https://bones.studio/](https://bones.studio/)).
-  Use of the underlying dataset is subject to the BONES Motion Capture Dataset License Agreement.
-  `roto.datasets.soma.prepare` builds the SOMA rig at the uniform SOMA shape of BONES-SEED from the user's own
-  download; roto holds no data of the dataset.
+  Use of the underlying dataset is subject to the BONES Motion Capture Dataset License Agreement. `roto prepare`
+  builds the SOMA rig at the uniform SOMA shape of BONES-SEED from the user's own download; roto holds no data of the
+  dataset.
 
 ## License
 
