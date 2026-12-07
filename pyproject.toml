@@ -5,8 +5,9 @@ description = "Whole-trajectory motion retargeting of human motion onto MuJoCo r
 readme = "README.md"
 license = "Apache-2.0"
 # The license of roto (LICENSE), the third-party notices and the license texts of the code that roto._core links
-# statically and of the works roto derives from (THIRD_PARTY_NOTICES.md).
-license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md", "cpp/licenses/*.txt", "licenses/*.txt"]
+# statically, of the works roto derives from and of the robot models (THIRD_PARTY_NOTICES.md).
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md", "cpp/licenses/*.txt", "licenses/*.txt",
+                 "assets/a3_ultra_t3d0/licenses/*.txt"]
 requires-python = "==3.14.*"
 keywords = ["motion retargeting", "trajectory optimization", "humanoid", "mujoco", "sqp"]
 classifiers = [

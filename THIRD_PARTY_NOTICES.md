@@ -7,6 +7,9 @@ code is licensed under the Apache License 2.0 (`LICENSE`).
 
 | work | license | what roto holds | where |
 |---|---|---|---|
+| [AgibotTech/A3-A3U-robot-model](https://github.com/AgibotTech/A3-A3U-robot-model), commit 589f508 | Mulan Permissive Software License v2 (AgiBot) | the A3 Ultra T3.0 meshes and URDF, and the MJCF built from them | `assets/a3_ultra_t3d0/` (license text in `licenses/MulanPSL-2.0.txt`) |
+| [UMR](https://github.com/hanyang9/UMR), commit d1cdaed | MIT (Copyright (c) 2026 Hanyang Cao and UMR contributors) | the humanoid bind poses; the slots of every robot are outputs of a port of its surface correspondence method and its body-segment table (the SOMA binding on the T-pose of the SOMA rig of BONES-SEED) | the npz files of every robot directory (license text in `licenses/UMR.txt`) |
+| [NVIDIA SOMA-X](https://huggingface.co/nvidia/SOMA-X), v0.3.4, with its identity model MHR, the Momentum Human Rig of [Meta](https://github.com/facebookresearch/MHR) | Apache-2.0 (Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES); MHR: Apache-2.0 (Copyright (c) Meta Platforms, Inc. and affiliates) | the face ids of the SOMA mesh in the SOMA binding | `soma_targets.npz` of every robot directory |
 | [NumPy](https://github.com/numpy/numpy) 2.5.5 | BSD-3-Clause (Copyright (c) 2005-2025, NumPy Developers) | the port of its pairwise summation (`pairwise_sum` of `numpy/_core/src/umath/loops_utils.h.src`) | `cpp/fp.hpp` (`row_sum`; license text in `licenses/numpy.txt`) |
 | [HPIPM](https://github.com/giaf/hpipm) 0.1.4 and [BLASFEO](https://github.com/giaf/blasfeo) 0.1.4.3 | BSD-2-Clause (Copyright (C) 2019 Gianluca Frison) | the patch of HPIPM: context lines of HPIPM files, new HPIPM files, and a function derived from `blasfeo_hp_dsyrk_dpotrf_ln_mn` of BLASFEO | `cpp/patches/hpipm-structured-rows.patch` (license texts in `cpp/licenses/HPIPM.txt` and `cpp/licenses/BLASFEO.txt`) |
 
