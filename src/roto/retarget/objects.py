@@ -24,54 +24,15 @@ from scipy.ndimage import gaussian_filter1d
 from scipy.spatial import ConvexHull
 from scipy.spatial.transform import Rotation
 
-from .. import ground, kin
-from ..ground import BODY_NAME
+from .. import ground
+from ..ground import model_with_boxes
+from ..hull import Hull
 from .config import SqpConfig
 from .contacts import ContactRows, fade, huber, tangents
 
-HULL_DIRS = 128       # lattice directions of the support hull of an object with more points than this
 BODY_PREFIX = "object_"   # the mocap body and the mesh of object i in the solver model
 SNAP_CLEAR = 0.003    # m, least target of a gap row over obj_margin
 MESH_FAR = 0.30       # m, source distance to an object from which ``SqpConfig.point_fade`` leaves the point weight
-CHUNK = 4096          # points of one exact distance query
-
-
-def sphere_directions(n: int) -> np.ndarray:
-    """(n, 3) unit vectors of a Fibonacci lattice on the sphere."""
-    i = np.arange(n) + 0.5
-    z, phi = 1.0 - 2.0 * i / n, np.pi * (1.0 + 5.0 ** 0.5) * i
-    r = np.sqrt(1.0 - z * z)
-    return np.stack([r * np.cos(phi), r * np.sin(phi), z], axis=1)
-
-
-def closest_on_triangles(p: np.ndarray, tri: np.ndarray) -> np.ndarray:
-    """(P, 3) closest point of the triangles ``tri`` (F, 3 corners, 3) to each point of ``p`` (P, 3): the nearest of
-    the closest points on the three edges of every triangle and of the projections that fall inside a triangle."""
-    a, b, c = tri[:, 0], tri[:, 1], tri[:, 2]
-    rows = np.arange(len(p))
-    best_d, best = np.full(len(p), np.inf), np.zeros((len(p), 3))
-
-    def take(q: np.ndarray) -> None:
-        d2 = ((p[:, None] - q) ** 2).sum(-1)
-        j = d2.argmin(axis=1)
-        dj = d2[rows, j]
-        m = dj < best_d
-        best_d[m], best[m] = dj[m], q[rows, j][m]
-
-    for u, v in ((a, b), (b, c), (c, a)):
-        e = v - u
-        s = np.clip(((p[:, None] - u) * e).sum(-1) / np.maximum((e * e).sum(-1), 1e-30), 0.0, 1.0)
-        take(u + s[..., None] * e)
-    n = np.cross(b - a, c - a)
-    area = np.linalg.norm(n, axis=1)
-    n = n / np.maximum(area, 1e-30)[:, None]
-    q = p[:, None] - ((p[:, None] - a) * n).sum(-1)[..., None] * n
-    inside = np.broadcast_to(area > 1e-12, q.shape[:2]).copy()
-    for u, v in ((a, b), (b, c), (c, a)):
-        inside &= (np.cross(v - u, q - u) * n).sum(-1) >= 0.0
-    with np.errstate(invalid="ignore"):
-        take(np.where(inside[..., None], q, np.inf))
-    return best
 
 
 @dataclass
@@ -80,13 +41,11 @@ class SceneObject:
 
     Attributes:
         name: Name of the object.
-        points: (P, 3) points of the object in its own frame. The object is their convex hull; with more than
-            HULL_DIRS points, the hull of their support points along HULL_DIRS directions.
+        points: (P, 3) points of the object in its own frame. The object is their convex hull.
         pos: (T, 3) position of the object frame in the world at every frame.
         quat: (T, 4) orientation of the object frame, w, x, y, z.
         vertices: (V, 3) hull vertices, object frame (derived).
         faces: (F, 3) hull triangles into ``vertices``, outward (derived).
-        planes: (F, 4) outward unit normal n and offset d of every face: n x + d <= 0 inside (derived).
     """
 
     name: str
@@ -95,7 +54,6 @@ class SceneObject:
     quat: np.ndarray
     vertices: np.ndarray = field(init=False)
     faces: np.ndarray = field(init=False)
-    planes: np.ndarray = field(init=False)
 
     def __post_init__(self):
         pts = np.asarray(self.points, dtype=np.float64)
@@ -103,10 +61,6 @@ class SceneObject:
         self.quat = self.quat / np.linalg.norm(self.quat, axis=1, keepdims=True)
         if not (np.isfinite(pts).all() and np.isfinite(self.pos).all() and np.isfinite(self.quat).all()):
             raise ValueError(f"object {self.name} holds non-finite values")
-        if len(pts) > HULL_DIRS:
-            cube = np.array([[x, y, z] for x in (-1, 0, 1) for y in (-1, 0, 1) for z in (-1, 0, 1) if x or y or z])
-            dirs = np.vstack([sphere_directions(HULL_DIRS), cube])   # the lattice and the 26 directions of a box
-            pts = pts[np.unique((pts @ dirs.T).argmax(axis=0))]
         hull = ConvexHull(pts)
         used = np.unique(hull.simplices)
         self.vertices = pts[used]
@@ -114,9 +68,7 @@ class SceneObject:
         tri = self.vertices[faces]
         flip = (np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]) * hull.equations[:, :3]).sum(axis=1) < 0.0
         faces[flip] = faces[flip][:, ::-1]
-        self.faces, self.planes = faces, hull.equations.copy()
-        self.center = 0.5 * (self.vertices.min(axis=0) + self.vertices.max(axis=0))
-        self.radius = float(np.linalg.norm(self.vertices - self.center, axis=1).max())
+        self.faces, self.hull = faces, Hull(self.vertices)
 
     @property
     def rot(self) -> np.ndarray:
@@ -129,25 +81,10 @@ class SceneObject:
 
     def signed_distance(self, x: np.ndarray, reach: float = np.inf) -> tuple[np.ndarray, np.ndarray]:
         """Signed distance (P,) of the points ``x`` (P, 3) of the object frame to the hull, negative inside, and its
-        unit gradient (P, 3): the normal of the nearest face inside the hull, the direction from the nearest point of
-        the hull outside it. A point whose largest face distance is ``reach`` or more reads that lower bound of its
-        distance and the normal of that face."""
-        x = np.asarray(x, dtype=np.float64).reshape(-1, 3)
-        d, n = np.empty(len(x)), np.empty((len(x), 3))
-        tri = self.vertices[self.faces]
-        for c in range(0, len(x), CHUNK):
-            xc = x[c:c + CHUNK]
-            s = xc @ self.planes[:, :3].T + self.planes[:, 3]
-            j = s.argmax(axis=1)
-            dc, nc = s[np.arange(len(xc)), j], self.planes[j, :3].copy()
-            out = np.flatnonzero((dc > 0.0) & (dc < reach))
-            if len(out):   # the nearest point of the hull lies on a face that the point sees
-                v = xc[out] - closest_on_triangles(xc[out], tri[(s[out] > 0.0).any(axis=0)])
-                r = np.linalg.norm(v, axis=1)
-                ok = r > 1e-9
-                dc[out[ok]], nc[out[ok]] = r[ok], v[ok] / r[ok, None]
-            d[c:c + CHUNK], n[c:c + CHUNK] = dc, nc
-        return d, n
+        unit gradient (P, 3) (``roto.hull.Hull.signed_distance``): the normal of the nearest face inside the hull, the
+        direction from the nearest point of the hull outside it. A point whose largest face distance is ``reach`` or
+        more reads that lower bound of its distance and the normal of that face."""
+        return self.hull.signed_distance(np.asarray(x, dtype=np.float64).reshape(-1, 3), reach)
 
     def samples(self, n: int, seed: int = 0) -> np.ndarray:
         """(n, 3) points on the hull surface in the object frame, drawn by face area with the fixed ``seed``."""
@@ -168,25 +105,14 @@ def model_with_scene(model_path: str, ground: np.ndarray,
     id of each ground box, -1 for a half-space, (N,) body id and (N,) geom id of each object). The object geoms take
     contype 2 and conaffinity 0: MuJoCo builds their hulls and collides them with nothing, the robot bodies and geoms
     keep the ids of the robot model. Without a finite box and an object, the robot model itself."""
-    finite = np.flatnonzero(np.isfinite(ground).all(axis=1))
-    geom = np.full(len(ground), -1)
-    none = np.zeros(0, dtype=int)
-    if not len(finite) and not len(objects):
-        return kin.load_model(str(model_path)), geom, none, none
-    spec = mujoco.MjSpec.from_file(str(model_path))
-    if len(finite):
-        body = spec.worldbody.add_body(name=BODY_NAME)
-        for i in finite:
-            lo, hi = ground[i, :3], ground[i, 3:]
-            body.add_geom(name=f"{BODY_NAME}_{i}", type=mujoco.mjtGeom.mjGEOM_BOX, size=(hi - lo) / 2,
-                          pos=(hi + lo) / 2, contype=0, conaffinity=0, group=3)
-    for i, o in enumerate(objects):
-        name = f"{BODY_PREFIX}{i}"
-        spec.add_mesh(name=name, uservert=o.vertices.ravel().tolist(), userface=o.faces.ravel().tolist())
-        body = spec.worldbody.add_body(name=name, mocap=True)
-        body.add_geom(name=name, type=mujoco.mjtGeom.mjGEOM_MESH, meshname=name, contype=2, conaffinity=0, group=3)
-    model = spec.compile()
-    geom[finite] = [model.geom(f"{BODY_NAME}_{i}").id for i in finite]
+    def add(spec: mujoco.MjSpec) -> None:
+        for i, o in enumerate(objects):
+            name = f"{BODY_PREFIX}{i}"
+            spec.add_mesh(name=name, uservert=o.vertices.ravel().tolist(), userface=o.faces.ravel().tolist())
+            body = spec.worldbody.add_body(name=name, mocap=True)
+            body.add_geom(name=name, type=mujoco.mjtGeom.mjGEOM_MESH, meshname=name, contype=2, conaffinity=0, group=3)
+
+    model, geom = model_with_boxes(model_path, ground, add if objects else None)
     names = [f"{BODY_PREFIX}{i}" for i in range(len(objects))]
     return (model, geom, np.array([model.body(n).id for n in names], dtype=int),
             np.array([model.geom(n).id for n in names], dtype=int))
@@ -377,8 +303,11 @@ def ground_gap_rows(gap: list | None, height: np.ndarray, slot_body: np.ndarray,
         sel = np.flatnonzero(slot_body == b)
         tot = gf[:, sel].sum(axis=1)
         mean = (gf[:, sel] * height[:, sel]).sum(axis=1) / np.maximum(tot, 1e-12)
-        if cfg.obj_smooth > 0 and len(mean) >= 3:   # the frames out of contact hold the last value
-            mean = mean[np.maximum.accumulate(np.where(tot > 0.0, np.arange(len(mean)), 0))]
+        if cfg.obj_smooth > 0 and len(mean) >= 3 and tot.any():
+            # the frames out of contact hold the last contact value, those before the first contact its value
+            idx = np.maximum.accumulate(np.where(tot > 0.0, np.arange(len(mean)), 0))
+            idx[:np.argmax(tot > 0.0)] = np.argmax(tot > 0.0)
+            mean = mean[idx]
             mean = gaussian_filter1d(mean, cfg.obj_smooth * fps / 30.0, mode="nearest")
         for t in np.flatnonzero(tot > 0.0):
             on = gf[t, sel] > 0.0

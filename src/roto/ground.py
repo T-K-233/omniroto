@@ -27,21 +27,24 @@ def check(ground) -> np.ndarray:
     return g
 
 
-def model_with_boxes(model_path: str, ground: np.ndarray) -> tuple[mujoco.MjModel, np.ndarray]:
+def model_with_boxes(model_path: str, ground: np.ndarray, extend=None) -> tuple[mujoco.MjModel, np.ndarray]:
     """The robot model with one static body BODY_NAME, last in the tree, holding a box geom per finite box of
     ``ground`` -> (model, (P,) geom id of each box, -1 for a half-space). The geoms take part in no MuJoCo contact
     (contype and conaffinity 0); robot body and geom ids are those of the robot model. Without a finite box, the
-    robot model itself (``kin.load_model``)."""
+    robot model itself (``kin.load_model``). ``extend`` (a function of the MjSpec) adds to the model before it is
+    compiled, after the ground body."""
     finite = np.flatnonzero(np.isfinite(ground).all(axis=1))
     geom = np.full(len(ground), -1)
-    if not len(finite):
+    if not len(finite) and extend is None:
         return kin.load_model(str(model_path)), geom
     spec = mujoco.MjSpec.from_file(str(model_path))
-    body = spec.worldbody.add_body(name=BODY_NAME)
+    body = spec.worldbody.add_body(name=BODY_NAME) if len(finite) else None
     for i in finite:
         lo, hi = ground[i, :3], ground[i, 3:]
         body.add_geom(name=f"{BODY_NAME}_{i}", type=mujoco.mjtGeom.mjGEOM_BOX, size=(hi - lo) / 2, pos=(hi + lo) / 2,
                       contype=0, conaffinity=0, group=3)
+    if extend is not None:
+        extend(spec)
     model = spec.compile()
     geom[finite] = [model.geom(f"{BODY_NAME}_{i}").id for i in finite]
     return model, geom
