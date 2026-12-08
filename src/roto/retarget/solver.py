@@ -3,8 +3,9 @@
 The problem over the joint trajectory q_0..q_{T-1}:
   minimise   tracking of the slots (points and normals, slot weights)
            + smoothness (second difference of every dof, hinge / root weights)
-           + Huber cost of the ground contact rows
-           + w_coll * L1 of the self-collision rows of every frame
+           + Huber cost of the ground contact rows, and of the tangential and gap rows on the scene objects
+           + w_mesh * Laplacian deformation energy of the interaction mesh (mesh.py)
+           + w_coll * L1 of the self-collision rows and of the rows of the colliders against the scene objects
   subject to joint ranges, fixed-tendon ranges, every floor sample and, against a finite ground box, the ground
   collider of every robot body at least ground_margin from the ground, |joint velocity| <= the MJCF velocity limit.
 The ground (``Problem.ground``, boxes of ``roto.ground``) is the floor plane z = 0 or the boxes of a terrain (a PARC
@@ -18,8 +19,8 @@ from typing import NamedTuple
 import mujoco
 import numpy as np
 
-from .. import _core, collision, ground, kin, ocp
-from . import contacts, warm
+from .. import _core, collision, kin, ocp
+from . import contacts, mesh, objects, warm
 from .config import (
     DELTA_MAX,
     DELTA_MIN,
@@ -51,6 +52,8 @@ class Terms:
     point: float = 0.0            # 0.5 sum over the tracked slots of weight x squared point error (m^2)
     normal: float = 0.0           # 0.5 w_normal sum of squared normal errors
     smooth: float = 0.0           # 0.5 sum of lam c^2, c the second difference
+    mesh: float = 0.0             # w_mesh x Laplacian deformation energy of the interaction mesh
+    gap: float = 0.0              # Huber cost of the gap rows of the object contact rule (weighted)
     ground_sum: float = 0.0        # m below ground_margin, summed over the samples and frames
     ground_max: float = 0.0        # m below ground_margin, largest
     limit_sum: float = 0.0        # rad outside the joint ranges, summed over the hinges and frames
@@ -72,7 +75,7 @@ class Terms:
     @property
     def f(self) -> float:
         """Tracking and smoothness terms (the contact cost enters ``merit``)."""
-        return self.point + self.normal + self.smooth
+        return self.point + self.normal + self.smooth + self.mesh + self.gap
 
     def merit(self, cfg: SqpConfig) -> float:
         """Objective of a trajectory that holds the hard constraints."""
@@ -94,6 +97,8 @@ class FrameLin:
     gp: "GroundPairs"                 # ground distances of the floor samples (``FloorSamples.heights``)
     point: float                      # 0.5 sum of weighted squared point errors
     normal: float                     # 0.5 sum of weighted squared normal errors
+    mesh: float = 0.0                 # w_mesh x Laplacian deformation energy of the frame
+    gap: float = 0.0                  # Huber cost of the gap rows of the frame
     dist: np.ndarray | None = None    # (P,) collision pair distances
     grad: np.ndarray | None = None    # (P, nv) collision pair distance gradients
     hull_d: np.ndarray | None = None  # (H,) hull pair distances (``Solver.hull``), capped at the query cutoff
@@ -205,7 +210,9 @@ class Solver:
     def __init__(self, problem: Problem, cfg: SqpConfig):
         self.cfg, self.fps, self.T = cfg, problem.fps, problem.targets.shape[0]
         self.ground = problem.ground
-        self.model, box_geom = ground.model_with_boxes(problem.model_path, self.ground)
+        self.objects = problem.objects
+        self.model, box_geom, obj_body, obj_geom = objects.model_with_scene(problem.model_path, self.ground,
+                                                                           self.objects)
         self.data = mujoco.MjData(self.model)
         m = self.model
         bad = [m.joint(j).name for j in range(m.njnt)
@@ -221,6 +228,10 @@ class Solver:
             raise ValueError(f"the contact rule needs 0 <= contact_full < contact_zero and contact_delta > 0, not "
                              f"{cfg.contact_full}, {cfg.contact_zero}, {cfg.contact_delta}")
         self.bind_qpos = problem.bind_qpos
+        # ---- scene objects: mocap bodies posed at every frame (``pose``)
+        self.obj_mocap = m.body_mocapid[obj_body]
+        self.obj_pos = np.array([o.pos for o in self.objects]).reshape(len(self.objects), self.T, 3)
+        self.obj_quat = np.array([o.quat for o in self.objects]).reshape(len(self.objects), self.T, 4)
         # ---- decision coordinates: tangent motions dq (nv); hinges
         self.nv = m.nv
         _, self.hinge_dof, self.hinge_qpos = kin.hinges(m)
@@ -250,7 +261,16 @@ class Solver:
         # ---- ground contact rows between consecutive frames; weights depend on the source only, settings at RATE_FPS
         k = self.fps / RATE_FPS
         self.contact = contacts.contact_rows(self.targets, self.ground, self.slot_bid, self.fps, cfg)
-        self.con_w = [np.repeat(cfg.w_contact * k * s, 2) for s in self.contact.fade]   # per interval (rows,) slopes
+        # ---- rows on the scene objects (objects.scene_rows), ground gap rows, interaction mesh
+        is_obj = np.isin(np.arange(m.nbody), obj_body)
+        ends = np.setdiff1d(np.arange(1, m.nbody)[~is_obj[1:]], m.body_parentid)   # robot bodies without a child
+        rows, gap, self.calm, near = objects.scene_rows(self.targets, self.objects, self.slot_bid, ends, self.fps, cfg)
+        if rows is not None:
+            self.contact = objects.merge_rows(self.contact, rows)
+        self.gap = objects.ground_gap_rows(gap, self.contact.height, self.slot_bid, self.fps, cfg)
+        self.sqrtw_t = None if near is None else self.sqrtw * np.sqrt(1.0 - cfg.point_fade * near[:, self.wmask])
+        self.mesh = mesh.InteractionMesh(self.targets, self.objects, self.ground, cfg) if cfg.w_mesh > 0 else None
+        self.con_w = [np.repeat(k * w, 2) for w in self.contact.weight]   # per interval (rows,) slopes
         self.con_delta = cfg.contact_delta / k   # Huber half-width
         self.con_full = [np.repeat(s >= contacts.COUNT_FADE, 2) for s in self.contact.fade]   # counted by contact_max
         self.n_contact_slot_frames = int((self.contact.height < cfg.contact_zero).sum())
@@ -265,24 +285,34 @@ class Solver:
                              "line-search distance queries stop at coll_margin")
         # ---- self-collision pairs (collision.tree_pairs); margin (P,): the clearance of each pair, coll_margin or less
         # where the robot is built closer (collision.rest_clearance)
-        tree = collision.tree_pairs(m)
+        tree = collision.tree_pairs(kin.load_model(problem.model_path))   # the robot's ids hold in the scene model
         if not len(tree):
             raise ValueError(f"{problem.model_path}: no self-collision pair (tools/build_colliders.py writes the "
                              "collision geoms)")
-        self.coll = collision.CollisionPairs(m, tree)
+        bodies = [b for b in range(1, m.nbody) if not is_obj[b] and collision.collision_geoms(m, b)]
+        geoms = {b: collision.collision_geoms(m, b) for b in bodies}
         self.margin = collision.rest_clearance(m, collision.CollisionPairs(m, tree), problem.rest_qpos,
                                                cfg.coll_margin)
+        # ---- object pairs: every robot collider against every object, after the self pairs, clearance obj_margin
+        op = [(b, i) for i in range(len(obj_body)) for b in bodies] if cfg.obj_collide else []
+        if cfg.obj_margin > cfg.coll_margin:
+            raise ValueError(f"obj_margin {cfg.obj_margin} m exceeds coll_margin {cfg.coll_margin} m: the "
+                             "line-search distance queries stop at coll_margin")
+        self.coll = collision.CollisionPairs(
+            m, np.vstack([tree, np.array([[b, obj_body[i]] for b, i in op], dtype=int).reshape(-1, 2)]),
+            [(geoms[a], geoms[b]) for a, b in tree.tolist()] + [(geoms[b], [int(obj_geom[i])]) for b, i in op])
+        self.margin = np.concatenate([self.margin, np.full(len(op), cfg.obj_margin)])
         # ---- hull pairs: the collider of every robot body (the convex hull of its visual meshes) against every
         # finite ground box, none on the floor plane; a box's edges and corners can enter a hull between its floor
         # samples. hull_box (H,): the box of each pair; robot_geoms: the geoms the root shift moves; shift_jac: the
         # body Jacobians of a root translation, which moves every robot body of a hull pair by itself
-        bodies = [b for b in range(1, m.nbody) if collision.collision_geoms(m, b)]
         hp = [(b, j) for j in np.flatnonzero(box_geom >= 0) for b in bodies]
         self.hull = collision.CollisionPairs(m, np.array([[b, m.geom_bodyid[box_geom[j]]] for b, j in hp],
                                                          dtype=int).reshape(-1, 2),
                                              [(collision.collision_geoms(m, b), [int(box_geom[j])]) for b, j in hp])
         self.hull_box = np.array([j for _, j in hp], dtype=int)
-        self.robot_geoms = np.flatnonzero((m.geom_bodyid > 0) & ~np.isin(np.arange(m.ngeom), box_geom))
+        self.robot_geoms = np.flatnonzero((m.geom_bodyid > 0) & ~np.isin(np.arange(m.ngeom), box_geom)
+                                          & ~np.isin(np.arange(m.ngeom), obj_geom))
         jacp = np.zeros((m.nbody, 3, 3))
         jacp[self.hull.body_pairs[:, 0]] = np.eye(3)
         self.shift_jac = kin.BodyJacobians(jacp, np.zeros_like(jacp), None)
@@ -303,18 +333,25 @@ class Solver:
         With ``with_jac``: the body and slot point Jacobians, the collision gradients, and the Gauss-Newton Hessian and
         gradient of tracking plus the step damping ``0.5 W_DAMP |dq|^2`` (Hessian W_DAMP I, no gradient).
         """
-        m, d = self.model, self.data
-        kin.forward(m, d, qt)
+        m, d, cfg = self.model, self.data, self.cfg
+        self.pose(t, qt)
         bj = kin.body_jacobians(m, d) if with_jac else None
         xpos, xmat = d.xpos, d.xmat.reshape(-1, 3, 3)
         p_s, r_s = kin.point_positions(xpos, xmat, self.slot_bid, self.slot_local)
-        res_p = (p_s[self.wmask] - self.targets[t][self.wmask]) * self.sqrtw[:, None]
+        sqrtw = self.sqrtw if self.sqrtw_t is None else self.sqrtw_t[t]
+        res_p = (p_s[self.wmask] - self.targets[t][self.wmask]) * sqrtw[:, None]
         n_s = kin.point_offsets(xmat, self.slot_bid, self.slot_nlocal)
         res_n = (n_s[self.nmask] - self.normal_targets[t][self.nmask]) * self.sqrtwn
         gp = self.floor_samples.heights(xpos, xmat, self.cfg.ground_margin + GROUND_NEAR)
         rec = self.hull.query(m, d, self.cfg.ground_margin + GROUND_NEAR)
         fr = FrameLin(p_s=p_s, n_s=n_s, gp=gp, point=0.5 * float(np.sum(res_p * res_p)),
                       normal=0.5 * float(np.sum(res_n * res_n)), hull_d=rec.dist)
+        E, gap = None, ()
+        if self.mesh is not None:
+            e, E = self.mesh.energy(t, p_s[self.mesh.sel] - self.targets[t][self.mesh.sel])
+            fr.mesh = cfg.w_mesh * e
+        if self.gap is not None:
+            fr.gap, gap = objects.gap_cost(self.gap[t], t, p_s, self.calm, self.ground, cfg.contact_delta)
         if not with_jac:
             fr.dist = self.frame_query(t, qt, coll_cutoff).dist
             return fr
@@ -323,9 +360,18 @@ class Solver:
         fr.dist, fr.grad = self.coll.gradients(m, d, bj, self.frame_query(t, qt, coll_cutoff))
         nv = self.nv
         J_s = kin.point_jacobians(bj, self.slot_bid, r_s)
-        Jw = (J_s[self.wmask] * self.sqrtw[:, None, None]).reshape(-1, nv)
+        Jw = (J_s[self.wmask] * sqrtw[:, None, None]).reshape(-1, nv)
         H = Jw.T @ Jw + W_DAMP * np.eye(self.nv)
         g = Jw.T @ res_p.ravel()
+        if E is not None:   # Gauss-Newton model of the mesh energy: E(dq) = E + L_R J dq
+            JE = (self.mesh.L[t] @ J_s[self.mesh.sel].reshape(len(self.mesh.sel), -1)).reshape(-1, nv)
+            H += cfg.w_mesh * (JE.T @ JE)
+            g += cfg.w_mesh * (JE.T @ E.ravel())
+        for ks, n, hg, hc, one in gap:   # Huber model of the gap rows, as the contact rows
+            G = np.einsum("kj,kjv->kv", n, J_s[ks])
+            G = G.sum(axis=0, keepdims=True) if one else G
+            H += G.T @ (G * hc[:, None])
+            g += G.T @ hg
         if self.nmask.any():
             Jn = (kin.normal_jacobians(bj, self.slot_bid[self.nmask], n_s[self.nmask]) * self.sqrtwn).reshape(-1, nv)
             H += Jn.T @ Jn
@@ -342,7 +388,7 @@ class Solver:
         d_trial + g_trial (dq - step) >= m. They hold what a row linearised at q misses: the curvature of a ground
         distance under rotation, and the other side of a kink of a pair distance."""
         cfg, m, d = self.cfg, self.model, self.data
-        kin.forward(m, d, q_trial)
+        self.pose(t, q_trial)
         bj = kin.body_jacobians(m, d)
         gp = self.floor_samples.heights(d.xpos, d.xmat.reshape(-1, 3, 3), cfg.ground_margin + GROUND_NEAR)
         idx = np.flatnonzero(gp.d < cfg.ground_margin)
@@ -394,6 +440,13 @@ class Solver:
         return r._replace(sample=np.vstack([r.sample, sample]), hull=np.concatenate([r.hull, hull]),
                           covered=np.union1d(r.covered, sample[:, 0] * len(self.ground) + sample[:, 1]))
 
+    def pose(self, t: int, qt: np.ndarray) -> None:
+        """Pose ``qt`` and the scene objects of frame ``t`` into ``self.data`` (``kin.forward``)."""
+        if len(self.obj_mocap):
+            self.data.mocap_pos[self.obj_mocap] = self.obj_pos[:, t]
+            self.data.mocap_quat[self.obj_mocap] = self.obj_quat[:, t]
+        kin.forward(self.model, self.data, qt)
+
     def frame_query(self, t: int, qt: np.ndarray, cutoff: float,
                     pairs: np.ndarray | None = None) -> collision.PoseDistances:
         """Pair distances (``CollisionPairs.query``) of pose ``qt`` of frame ``t``, which ``self.data`` holds. The last
@@ -419,7 +472,7 @@ class Solver:
         cfg, d = self.cfg, self.data
         new = []
         for t, (st, r) in enumerate(zip(stages, self.row_ids)):
-            kin.forward(self.model, d, q_full[t])
+            self.pose(t, q_full[t])
             gp = self.floor_samples.heights(d.xpos, d.xmat.reshape(-1, 3, 3), cfg.ground_margin + GROUND_NEAR, r.sample)
             c_ground = gp.d[gp.find(r.sample, len(self.ground))]
             hull = self.hull.query(self.model, d, np.inf, pairs=np.unique(r.hull))
@@ -571,11 +624,12 @@ class Solver:
         r = self.contact.residual(t - 1, p_prev, p_s).ravel()
         return (r, *contacts.huber(r, self.con_w[t - 1], self.con_delta))
 
-    def contact_jacobian(self, t: int, J: np.ndarray) -> np.ndarray:
-        """(rows, nv) rows of the slot point Jacobians ``J`` (K, 3, nv) of frame t-1 or t for the contact rows of the
-        interval t-1 -> t: two per contact slot, along its tangents."""
+    def contact_jacobian(self, t: int, J: np.ndarray, later: bool) -> np.ndarray:
+        """(rows, nv) rows of the slot point Jacobians ``J`` (K, 3, nv) of frame t-1 (``later`` False) or t (True) for
+        the contact rows of the interval t-1 -> t: two per contact slot, along its row directions at that frame."""
         c = self.contact
-        return np.einsum("kij,kjv->kiv", c.tangent[t - 1], J[c.slots[t - 1]]).reshape(-1, self.nv)
+        dirs = c.tangent_next[t - 1] if later else c.tangent[t - 1]
+        return np.einsum("kij,kjv->kiv", dirs, J[c.slots[t - 1]]).reshape(-1, self.nv)
 
     def _pass(self, q: np.ndarray, with_jac: bool, delta: float,
               coll_cutoff: float) -> tuple[list[ocp.Stage] | None, np.ndarray, Terms]:
@@ -604,6 +658,8 @@ class Solver:
             p_s, gp, dist = fr.p_s, fr.gp, fr.dist
             terms.point += fr.point
             terms.normal += fr.normal
+            terms.mesh += fr.mesh
+            terms.gap += fr.gap
             # ground contact rows between t-1 and t: p(t) - p(t-1) = d
             n_con = len(self.con_w[t - 1]) if t > 0 else 0
             if n_con:
@@ -628,8 +684,8 @@ class Solver:
             if n_con:
                 st_prev = stages[t - 1]
                 # Gauss-Newton model of the Huber cost of r(dq) = r_con - (C dq_t + D dq_{t+1})
-                st_prev.con_C = -self.contact_jacobian(t, prev_J)
-                st_prev.con_D = self.contact_jacobian(t, J_s)
+                st_prev.con_C = -self.contact_jacobian(t, prev_J, False)
+                st_prev.con_D = self.contact_jacobian(t, J_s, True)
                 st_prev.con_grad, st_prev.con_curv = hg, hc
             prev_J = J_s
             lb, ub = self.hinge_box(qh[t])
@@ -815,6 +871,8 @@ class Solver:
             n_contact_rows=2 * sum(len(k) for k in self.contact.slots),
             n_contact_slot_frames=self.n_contact_slot_frames, n_floor_samples=len(self.floor_samples),
             n_collision_pairs=len(self.coll), n_hull_pairs=len(self.hull_box),
+            n_objects=len(self.objects),
+            n_gap_rows=0 if self.gap is None else sum(len(r[1]) for rows in self.gap for r in rows),
             hpipm_builds=self.hp_cache.n_build,
             hpipm_iters_total=int(sum(h["qp_iters"] + h["soc_qp_iters"] for h in history)),
             history=history, config=asdict(cfg),

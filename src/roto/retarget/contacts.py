@@ -47,21 +47,28 @@ def tangents(normal: np.ndarray) -> np.ndarray:
 
 
 class ContactRows(NamedTuple):
-    """The contact rows of a clip (``contact_rows``): the (T, K) distance ``height`` of every source slot to the ground
-    and, per interval t -> t+1, the slots in contact at t and t+1 (n,), their row directions (n, 2, 3), their
-    displacement targets along them (n, 2) and their fades (n,)."""
+    """The contact rows of a clip (``contact_rows``; ``objects.contact_rows`` for the rows on scene objects): the
+    (T, K) distance ``height`` of every source slot to the ground and, per interval t -> t+1, the slots in contact at
+    t and t+1 (n,), their row directions at t (n, 2, 3), their displacement targets along them (n, 2), their fades
+    (n,), their row directions at t+1 (those at t on the static ground), whether the speed gate holds their body
+    planted (n,) and their Huber slopes per metre at RATE_FPS (n,). A row reads
+    disp - (tangent_next p_{t+1} - tangent p_t)."""
 
     height: np.ndarray
     slots: list[np.ndarray]
     tangent: list[np.ndarray]
     disp: list[np.ndarray]
     fade: list[np.ndarray]
+    tangent_next: list[np.ndarray]
+    planted: list[np.ndarray]
+    weight: list[np.ndarray]
 
     def residual(self, t: int, p: np.ndarray, p_next: np.ndarray) -> np.ndarray:
         """(n, 2) residuals of the rows of interval t -> t+1 at the (K, 3) robot slot positions ``p`` of frame t and
         ``p_next`` of frame t+1: the displacement target less the robot slot displacement along each row."""
         k = self.slots[t]
-        return self.disp[t] - np.einsum("kij,kj->ki", self.tangent[t], p_next[k] - p[k])
+        return self.disp[t] - (np.einsum("kij,kj->ki", self.tangent_next[t], p_next[k])
+                               - np.einsum("kij,kj->ki", self.tangent[t], p[k]))
 
 
 def contact_rows(targets: np.ndarray, ground: np.ndarray, slot_body: np.ndarray, fps: float,
@@ -76,7 +83,8 @@ def contact_rows(targets: np.ndarray, ground: np.ndarray, slot_body: np.ndarray,
     source. A body whose contact slots move at most ``cfg.contact_speed`` (m/s, the fade-weighted mean of their slot
     speeds, each the norm of the 3-D displacement times ``fps``) gets zero targets, which removes capture noise from
     planted contacts; a foot that turns about a point of its contact patch counts as moving (docs/formulation.md,
-    Ground).
+    Ground). A row weighs ``cfg.w_contact`` times its fade; under ``cfg.stance`` "hard" the rows of a planted body
+    weigh ``cfg.w_stance`` times their fade.
     """
     height = distance(ground, targets)
     up = normal(ground, 0.5 * (targets[:-1] + targets[1:]))
@@ -84,20 +92,26 @@ def contact_rows(targets: np.ndarray, ground: np.ndarray, slot_body: np.ndarray,
     on = fades > 0.0
     both = on[:-1] & on[1:]
     step = np.diff(targets, axis=0)
-    rows = ContactRows(height, [], [], [], [])
+    if cfg.stance not in ("soft", "hard"):
+        raise ValueError(f"stance is {cfg.stance!r}, expected 'soft' or 'hard'")
+    rows = ContactRows(height, [], [], [], [], [], [], [])
     for t in range(len(both)):
         ks = np.flatnonzero(both[t])
         d = step[t, ks]
         wk = np.minimum(fades[t, ks], fades[t + 1, ks])
         bk = slot_body[ks]
+        planted = np.zeros(len(ks), dtype=bool)
         for b in np.unique(bk):
             sel = bk == b
             ws = wk[sel]
             if ws @ np.linalg.norm(d[sel], axis=1) / ws.sum() * fps <= cfg.contact_speed:
-                d[sel] = 0.0
+                d[sel], planted[sel] = 0.0, True
         tk = tangents(up[t, ks])
         rows.slots.append(ks)
         rows.tangent.append(tk)
+        rows.tangent_next.append(tk)
         rows.disp.append(np.einsum("kij,kj->ki", tk, d))
         rows.fade.append(wk)
+        rows.planted.append(planted)
+        rows.weight.append(wk * np.where(planted & (cfg.stance == "hard"), cfg.w_stance, cfg.w_contact))
     return rows

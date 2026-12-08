@@ -11,7 +11,7 @@ CFG = SqpConfig()   # contact_full 1 cm, contact_zero 3 cm, contact_speed 2 cm/s
 
 def _rows(tg, body, boxes=ground.FLOOR):
     """(slots, tangent, disp, fade) of the contact rows of the (T, K, 3) targets ``tg`` at 30 fps."""
-    return contacts.contact_rows(tg, boxes, body, 30.0, CFG)[1:]
+    return contacts.contact_rows(tg, boxes, body, 30.0, CFG)[1:5]
 
 
 def test_contact_rows_copy_slide_and_pin_noise():
@@ -25,7 +25,7 @@ def test_contact_rows_copy_slide_and_pin_noise():
     body = np.array([7, 7, 9, 9])
     rows = contacts.contact_rows(tg, ground.FLOOR, body, 30.0, CFG)
     assert np.array_equal(rows.height, tg[..., 2])   # the floor plane: the height of the source slot, to the bit
-    slots, tan, disp, wts = rows[1:]
+    slots, tan, disp, wts = rows[1:5]
     assert len(slots) == len(tan) == len(disp) == len(wts) == T - 1
     for t in range(T - 1):
         assert slots[t].tolist() == [0, 1, 2]

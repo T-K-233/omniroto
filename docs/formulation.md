@@ -77,6 +77,40 @@ the floor samples keep a signed distance of at least `ground_margin` to it, and 
   horizontal and one vertical, on the floor plane they are x and y. The motion along the normal has no contact row;
   the non-penetration rows bound it.
 
+## Objects and the interaction mesh
+
+A problem can hold rigid objects (`Problem.objects`, `retarget/objects.py`): each a convex hull with a given pose at
+every frame. The solver does not move an object. A source that scales its motion to the robot scales its objects, their
+trajectories and their timing by the same factor (`datasets/body19.py`). Four terms act on them, all off without
+objects:
+
+- Non-penetration (`obj_collide`): every robot collider keeps `obj_margin` from every object, as an L1 cost at
+  `w_coll` on the pairs, with the self-collision pairs. It is a cost with an exact penalty, not a constraint.
+- Object contact, tangential (`w_obj_contact`): the ground contact rule in the frame of the object. A slot whose
+  source lies within `obj_contact_zero` of an object at two frames in a row moves relative to the object, along the
+  two tangents of its surface, as its source does; a body whose contact slots move less than `contact_speed` relative
+  to the object holds it without sliding.
+- Object contact, normal (`w_obj_gap`): such a slot keeps a target distance to the object, Huber as the contact rows.
+  The target is its source distance; with `obj_snap` a hand or foot whose source comes within `obj_contact_full`
+  touches the object. Each body weighs at most `w_obj_gap`.
+- Interaction mesh (`w_mesh`, `retarget/mesh.py`): at every frame a Delaunay tetrahedralisation over `mesh_slots`
+  source slots, `mesh_obj_samples` points of every object and a lattice of floor points (`mesh_ground`). With L the
+  matrix I - D^-1 A of its edges, the cost is 0.5 `w_mesh` |L (p - p_src)|^2 over the vertices: the object and floor
+  vertices are the same on both sides, so only the slot columns of L act. This is the Laplacian deformation energy
+  of OmniRetarget (arXiv 2509.26633), here one term of the whole-clip problem, linear in the slot positions.
+  `point_fade` lowers the absolute point weight of the slots near an object.
+
+The object contact rows are stiff, so they take smooth targets: the object poses and the source distances pass a
+Gaussian filter over time (`obj_smooth`, 1.5 frames at 30 fps), and the rows of a slot lose weight where the point of
+the object under it jumps (`obj_jerk`). The non-penetration rows keep the given poses.
+
+Ground gap rows (`w_ground_gap`, off by default) hold a body in ground contact at the mean height of its source
+slots over the ground, one row per body and frame. With the object rows on, they keep a stance foot down when the
+hands are pulled to a low object.
+
+`stance="hard"` weighs the planted ground rows at `w_stance` in place of `w_contact`: an exact penalty on the planted
+slots, not an equality constraint.
+
 ## Solver
 
 Each SQP step is one optimal-control QP (`ocp.py`) with one stage per frame. The state of stage k is
@@ -201,6 +235,10 @@ The `SqpConfig` docstring defines each setting; solver internals are module cons
 - The collision rows hold at the frames: between two frames a fast thin link can pass through another body.
 - A clip can stop at `max_iter` before the stationarity test holds. The QA flag `stop` marks such a clip.
 - A BVH clip stands on the floor plane z = 0.
+- An object is its convex hull: a hand cannot reach into a concave object (a bowl, a handle), and the object rows
+  act on colliders and slots at the frames only. The source skin is a generic body without finger motion, so the
+  source distance of a hand to a held object is good to a few cm; `obj_snap` closes it. With the object contact rows
+  a clip more often stops at `max_iter`.
 - No contact row acts along the ground normal ([Ground](#ground)): only the point tracking pulls a slot in contact
   down to the ground, so a stance foot can rest a few mm above it. On 1000 BONES-SEED clips on the A3, the QA
   `hover_mm_med` is positive on 895 of the 998 clips that measure it, median 3.7 mm.

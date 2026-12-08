@@ -108,7 +108,7 @@ class FrameProblem:
         term if ``prox``; hard violation, its largest entry, collision and ground violation, ``Solver.frame``)."""
         sv, cfg = self.solver, self.solver.cfg
         fr = sv.frame(self.t, qt, False, coll_cutoff=cfg.coll_margin)
-        f = fr.point + fr.normal
+        f = fr.point + fr.normal + fr.mesh + fr.gap
         v1 = self._velocities(qt)
         for side, v in zip(self.sides, v1):
             f += 0.5 * self.w_vel * prox * float(v[sv.hinge_dof] @ v[sv.hinge_dof])
@@ -163,7 +163,7 @@ class FrameProblem:
                 g = g + J.T @ (sv.lam * (v - side.v2))
             if side.n_con:
                 _, _, hg, hc = self._contact(side, fr.p_s)
-                A = sv.contact_jacobian(side.k, fr.J_s)
+                A = sv.contact_jacobian(side.k, fr.J_s, side.step == 1)
                 H = H + A.T @ (A * hc[:, None])
                 g = g - side.step * (A.T @ hg)   # the residual holds -p_t in time order and +p_t in reverse
         if len(v1) == 2:   # the second difference centred at t, of Jacobian J1[0] + J1[1]

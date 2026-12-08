@@ -37,6 +37,7 @@ class Clip:
         arrays: Reader npz fields as a function of the solver info, or None.
         slots: Robot slot fields of the source's own binding (a PARC clip: ``Robot.parc``); they replace those of
             retarget_slots.npz in the problem and the QA. None for the SOMA binding of retarget_slots.npz.
+        objects: ``Problem.objects``: the scene objects of the clip, none by default.
     """
 
     source: Source
@@ -46,6 +47,7 @@ class Clip:
     files: dict[str, Path] = field(default_factory=dict)
     arrays: Callable[[dict], dict] | None = None
     slots: dict | None = None
+    objects: tuple = ()
 
 
 def clip_robot(clip: Clip, robot: Robot) -> Robot:
@@ -55,7 +57,7 @@ def clip_robot(clip: Clip, robot: Robot) -> Robot:
 
 def build_problem(clip: Clip, robot: Robot) -> Problem:
     """The Problem of ``clip`` on ``robot`` (``clip_robot``)."""
-    return problem_from_source(clip.source, clip_robot(clip, robot), clip.ground)
+    return problem_from_source(clip.source, clip_robot(clip, robot), clip.ground, clip.objects)
 
 
 def versions(robot: Robot, files: dict[str, Path] | None = None) -> dict:
@@ -94,7 +96,8 @@ def write_npz(out: str | Path, **arrays) -> None:
         raise
 
 
-def solve_clip(clip: Clip, robot: Robot, out: str | Path, stem: str | None = None, t0: float | None = None) -> dict:
+def solve_clip(clip: Clip, robot: Robot, out: str | Path, stem: str | None = None, t0: float | None = None,
+               cfg=None) -> dict:
     """Solve ``clip`` on ``robot`` and write the npz ``out`` atomically -> the summary record of the clip.
 
     The npz holds qpos, fps, stem, joint_names, info and the fields of ``clip.arrays(info)``. ``info`` is the solver
@@ -105,7 +108,7 @@ def solve_clip(clip: Clip, robot: Robot, out: str | Path, stem: str | None = Non
     t0 = time.perf_counter() if t0 is None else t0
     stem = clip.name if stem is None else stem
     extra = {"versions": versions(robot, clip.files), **clip.info}
-    q, info = solve(build_problem(clip, robot))
+    q, info = solve(build_problem(clip, robot), cfg)
     info.update(extra)
     model = kin.load_model(robot.model_path)
     rec = dict(stem=stem, status="ok", frames=info["frames"], seconds=round(time.perf_counter() - t0, 2),

@@ -1,6 +1,11 @@
-# roto
+# OmniRoto
 
-[![roto and four other retargeters on the same clips, on the G1 and the A3](docs/_static/roto_gallery.webp)](docs/gallery.md)
+[![OmniRoto, roto and OmniRetarget on the same clips with an object, on the G1](docs/_static/omniroto_gallery.webp)](docs/gallery.md#omniroto-on-clips-with-an-object)
+
+OmniRoto is roto with scene objects: an object contact rule and the interaction mesh of OmniRetarget as terms of roto's
+whole-clip problem ([docs/formulation.md](docs/formulation.md#objects-and-the-interaction-mesh)). The animation sets it
+beside roto 0.1.0 and OmniRetarget on four clips ([docs/gallery.md](docs/gallery.md#omniroto-on-clips-with-an-object));
+roto's own gallery of clips without objects is on that page too.
 
 roto retargets human motion onto MuJoCo humanoid robots. It solves each clip as one trajectory optimization over the
 robot joint positions at every frame, with one sequential quadratic programming (SQP) solve over the whole clip.

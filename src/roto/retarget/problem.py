@@ -76,6 +76,8 @@ class Problem:
         rest_qpos: (R, nq) poses the robot is built in (``Robot.rest_qpos``).
         ground: (P, 6) boxes of the static ground (``roto.ground``): ``roto.ground.FLOOR``, the floor plane z = 0, or
             the boxes of a terrain.
+        objects: Scene objects (``roto.retarget.objects.SceneObject``), each with its pose at every frame; none by
+            default.
     """
 
     model_path: str
@@ -93,6 +95,7 @@ class Problem:
     floor_hull_tol: float
     rest_qpos: np.ndarray
     ground: np.ndarray
+    objects: tuple = ()
 
     def __post_init__(self):
         self.fps, self.floor_hull_tol = float(self.fps), float(self.floor_hull_tol)
@@ -118,6 +121,10 @@ class Problem:
         if (self.point_costs < 0).any() or (self.normal_costs < 0).any():
             raise ValueError("point_costs and normal_costs are >= 0 (0: not tracked)")
         self.ground = check_ground(self.ground)
+        self.objects = tuple(self.objects)
+        for o in self.objects:
+            if len(o.pos) != T or len(o.quat) != T:
+                raise ValueError(f"object {o.name} has {len(o.pos)} poses for {T} frames")
 
 
 @dataclass
@@ -191,8 +198,9 @@ def load_robot(robot: str | Path = ASSET_DIR) -> Robot:
                  rest_qpos=np.vstack([model.qpos0[None], bind[None]]), parc=parc)
 
 
-def problem_from_source(src: Source, robot: Robot, ground: np.ndarray = FLOOR) -> Problem:
-    """The Problem of the source ``src`` on ``robot`` on the ground ``ground`` (``Problem.ground``)."""
+def problem_from_source(src: Source, robot: Robot, ground: np.ndarray = FLOOR, objects: tuple = ()) -> Problem:
+    """The Problem of the source ``src`` on ``robot`` on the ground ``ground`` (``Problem.ground``) with the scene
+    objects ``objects`` (``Problem.objects``)."""
     return Problem(model_path=robot.model_path, fps=src.fps, targets=src.targets, normal_targets=src.normal_targets,
-                   bind_qpos=robot.bind_qpos, rest_qpos=robot.rest_qpos, ground=ground,
+                   bind_qpos=robot.bind_qpos, rest_qpos=robot.rest_qpos, ground=ground, objects=objects,
                    **{name: robot.slots[name] for name in SLOT_FIELDS})

@@ -5,6 +5,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- Scene objects of a clip (`Problem.objects`, `retarget/objects.py`): rigid convex objects with a given pose per
+  frame. The colliders keep off them, and the object contact rule holds the slots that touch an object in the source
+  on it: tangential rows in the frame of the object and gap rows along its normal.
+- The interaction mesh of OmniRetarget as a cost term of the whole-clip problem (`w_mesh`, `retarget/mesh.py`).
+- Ground gap rows along the ground normal (`w_ground_gap`) and a heavier weight on planted ground rows
+  (`stance="hard"`, `w_stance`); both off by default.
+- A reader of 19-body clips with objects, scaled to the robot with their objects (`roto.datasets.body19`), and the
+  study scripts `scripts/omni_run.py` and `scripts/omni_measure.py`.
+
 ## [0.1.0] - 2026-12-07
 
 ### Added
