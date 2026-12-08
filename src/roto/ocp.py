@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from . import _core
+from . import _core, _fast
 
 # HPIPM sees the cost (Q, S, R, q, r, slack weights), MU0, TOL_STAT and TOL_COMP times COST_SCALE: the same QP, but
 # its weights reach 3e4 (contact curvature) and unscaled HPIPM needs 3x the iterations
@@ -199,32 +199,56 @@ def model_decrease(prob: OcpProblem, dq: np.ndarray) -> float:
     return -float(m)
 
 
+BAND_ARGS = (30.0, 3e-3, 1e-2, 1e-7, 1e-6, 100)   # BandQp: mu0, thr0, tol_stat, tol_ineq, tol_comp, iter_max
+
+
+def _pack(prob: OcpProblem) -> tuple:
+    """The arrays of ``_fast.BandQp.solve`` for ``prob``: ragged rows stacked with offsets."""
+    st, T, nv = prob.stages, len(prob.stages), prob.nv
+    hinge = np.asarray(prob.hinge_dof if any(s.vel_lo is not None for s in st[:-1]) else [], dtype=np.int64)
+    nh, far = len(hinge), np.full(len(hinge), 1e3)   # a stage without velocity rows: bounds out of reach
+    lx, ux, hard = np.zeros((T, nv)), np.zeros((T, nv)), []
+    for k, s in enumerate(st):
+        lx[k], ux[k], C, lo = reachable(s, prob.delta)
+        hard.append((C, lo))
+
+    def cat(xs, w):
+        xs = [np.asarray(x, dtype=np.float64).reshape((-1, w) if w else -1) for x in xs]
+        return np.ascontiguousarray(np.concatenate(xs)) if xs else np.zeros((0, w) if w else 0)
+
+    def off(ns):
+        return np.concatenate([[0], np.cumsum(ns)]).astype(np.int64)
+
+    none = (np.zeros((0, nv)), np.zeros((0, nv)), np.zeros(0), np.zeros(0))
+    con = [(s.con_C, s.con_D, s.con_grad, s.con_curv) if s.con_C is not None and len(s.con_C) else none
+           for s in st[:-1]]
+    return (np.ascontiguousarray(np.stack([s.H for s in st])), np.stack([s.g for s in st]), prob.lam,
+            np.ascontiguousarray(prob.c), lx, ux, hinge,
+            cat([-far if s.vel_lo is None else s.vel_lo for s in st[:-1]], nh),
+            cat([far if s.vel_hi is None else s.vel_hi for s in st[:-1]], nh),
+            off([len(c[2]) for c in con]), *(cat([c[i] for c in con], nv if i < 2 else 0) for i in range(4)),
+            off([len(h[1]) for h in hard]), cat([h[0] for h in hard], nv), cat([h[1] for h in hard], 0),
+            off([len(s.l_coll) for s in st]), cat([s.C_coll for s in st], nv), cat([s.l_coll for s in st], 0),
+            cat([s.w_coll for s in st], 0))
+
+
 def solve_step(prob: OcpProblem, cache: HpipmCache) -> OcpResult:
-    """The trajectory step QP from a cold start, reusing the QP of ``cache`` while the stage dimensions are unchanged
-    (``_fill`` then writes the varying data only). A failed solve returns status != 0 and a zero step, which the SQP
-    rejects."""
+    """The trajectory step QP from a cold start (``_fast.BandQp``). A failed solve returns status != 0 and a zero
+    step, which the SQP rejects."""
     t0 = time.perf_counter()
-    N = len(prob.stages) - 1
-    dims = [(s.n_hard, len(prob.hinge_dof) if k < N and s.vel_lo is not None else 0, s.C_coll.shape[0])
-            for k, s in enumerate(prob.stages)]
-    reuse = cache.dims == dims
-    if not reuse:
-        cache.qp.build(*_ocp_dims(prob.nv, dims), dict(SOLVER_ARGS, warm_start=0))
-        cache.dims = dims
-        cache.n_build += 1
-    qp = cache.qp
-    _fill(qp, prob, dims, not reuse)
-    qp.solve()
-    dq = qp.steps(prob.nv)
-    status, iters = _status(qp, dq)
+    if getattr(cache, "band", None) is None:
+        cache.band = _fast.BandQp()
+    dq, status, iters, zl, zu, res = cache.band.solve(*_pack(prob), *BAND_ARGS)
+    if status == 0 and not np.all(np.isfinite(dq)):
+        status = -1
     note, pred, slope = "", 0.0, 0.0
     if status != 0:
-        note = (f"hpipm status {status} iters {iters} res stat {float(qp.info('max_res_stat')):.2e} comp "
-                f"{float(qp.info('max_res_comp')):.2e}")
+        note = f"band qp status {status} iters {iters} res stat {res[0]:.2e} ineq {res[1]:.2e} comp {res[2]:.2e}"
         dq = np.zeros_like(dq)
     else:
         pred = model_decrease(prob, dq)
-        slope = qp.slope([s.lb for s in prob.stages], [s.ub for s in prob.stages], prob.delta, COST_SCALE)
+        lb, ub = np.stack([s.lb for s in prob.stages]), np.stack([s.ub for s in prob.stages])
+        slope = float(zl[lb <= -prob.delta].sum() + zu[ub >= prob.delta].sum())
     return OcpResult(dq=dq, status=status, iters=iters, time_s=time.perf_counter() - t0, note=note, pred=pred,
                      slope=slope)
 
