@@ -163,7 +163,7 @@ class FrameProblem:
                 g = g + J.T @ (sv.lam * (v - side.v2))
             if side.n_con:
                 _, _, hg, hc = self._contact(side, fr.p_s)
-                A = sv.contact_jacobian(side.k, fr.J_s, side.step == 1)
+                A = sv.contact_jacobian(side.k, fr, side.step == 1)
                 H = H + A.T @ (A * hc[:, None])
                 g = g - side.step * (A.T @ hg)   # the residual holds -p_t in time order and +p_t in reverse
         if len(v1) == 2:   # the second difference centred at t, of Jacobian J1[0] + J1[1]

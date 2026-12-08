@@ -224,8 +224,8 @@ def _pack(prob: OcpProblem) -> tuple:
            for s in st[:-1]]
     return (np.ascontiguousarray(np.stack([s.H for s in st])), np.stack([s.g for s in st]), prob.lam,
             np.ascontiguousarray(prob.c), lx, ux, hinge,
-            cat([-far if s.vel_lo is None else s.vel_lo for s in st[:-1]], nh),
-            cat([far if s.vel_hi is None else s.vel_hi for s in st[:-1]], nh),
+            np.array([-far if s.vel_lo is None else s.vel_lo for s in st[:-1]], dtype=np.float64).reshape(T - 1, nh),
+            np.array([far if s.vel_hi is None else s.vel_hi for s in st[:-1]], dtype=np.float64).reshape(T - 1, nh),
             off([len(c[2]) for c in con]), *(cat([c[i] for c in con], nv if i < 2 else 0) for i in range(4)),
             off([len(h[1]) for h in hard]), cat([h[0] for h in hard], nv), cat([h[1] for h in hard], 0),
             off([len(s.l_coll) for s in st]), cat([s.C_coll for s in st], nv), cat([s.l_coll for s in st], 0),

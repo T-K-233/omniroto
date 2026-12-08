@@ -12,6 +12,7 @@ The ground (``Problem.ground``, boxes of ``roto.ground``) is the floor plane z =
 clip). Every step QP damps its step dq by 0.5 W_DAMP |dq_t|^2 per frame and holds the exact gradient of the
 smoothness, also on the root rotation (``smooth_rotation_gradient``); the merit of the line search is the cost above.
 """
+import os
 import time
 from dataclasses import asdict, dataclass, replace
 from typing import NamedTuple
@@ -19,7 +20,7 @@ from typing import NamedTuple
 import mujoco
 import numpy as np
 
-from .. import _core, collision, kin, ocp
+from .. import _core, _fast, collision, kin, ocp
 from . import contacts, mesh, objects, warm
 from .config import (
     DELTA_MAX,
@@ -93,6 +94,7 @@ class FrameLin:
     """Measures of one frame's pose and, after a linearisation, its Jacobians (``Solver.frame``)."""
 
     p_s: np.ndarray                   # (K, 3) slot positions
+    r_s: np.ndarray                   # (K, 3) their offsets from the body origins
     n_s: np.ndarray                   # (K, 3) slot normals in the world
     gp: "GroundPairs"                 # ground distances of the floor samples (``FloorSamples.heights``)
     point: float                      # 0.5 sum of weighted squared point errors
@@ -105,7 +107,6 @@ class FrameLin:
     hull_near: np.ndarray | None = None   # (n,) hull pairs within GROUND_NEAR of ground_margin, after a linearisation
     hull_g: np.ndarray | None = None  # (n, nv) their distance gradients
     bj: kin.BodyJacobians | None = None
-    J_s: np.ndarray | None = None     # (K, 3, nv) slot point Jacobians
     H: np.ndarray | None = None       # (nv, nv) Gauss-Newton Hessian of tracking + W_DAMP I
     g: np.ndarray | None = None       # (nv,) gradient of tracking
 
@@ -323,6 +324,36 @@ class Solver:
         self.row_ids = [None] * self.T  # RowIds of the stages of the last assembly, with the rows added since
         self._frame_dist = [[] for _ in range(self.T)]   # per frame: the last FRAME_KEEP (pose bytes, PoseDistances)
         self.hp_cache = ocp.HpipmCache()
+        self.engine = None if self.mesh is not None or self.gap is not None else _fast.Engine(self.engine_settings())
+
+    def engine_settings(self) -> dict:
+        """The fields of ``_fast.Engine``: the constant arrays of the frame evaluation, float64 or int64."""
+        fs, c, T, K = self.floor_samples, self.contact, self.T, len(self.slot_bid)
+
+        def f(x, *shape):
+            return np.ascontiguousarray(np.asarray(x, dtype=np.float64).reshape(shape or np.shape(x)))
+
+        def i(x):
+            return np.ascontiguousarray(x, dtype=np.int64)
+
+        def pairs(cp):
+            return {k: np.ascontiguousarray(v, dtype=bool if k == "gp_swap" else np.int64) for k, v in cp.flat.items()}
+
+        return dict(
+            model=self.model._address, T=T, threads=int(os.environ.get("ROTO_THREADS", 16)), w_damp=W_DAMP,
+            slot_bid=i(self.slot_bid), slot_local=f(self.slot_local), slot_nlocal=f(self.slot_nlocal),
+            widx=i(np.flatnonzero(self.wmask)), nidx=i(np.flatnonzero(self.nmask)),
+            sqrtw=f(self.sqrtw if self.sqrtw_t is None else self.sqrtw_t, -1, len(self.sqrtw)),
+            sqrtwn=float(self.sqrtwn), targets=f(self.targets, T, 3 * K),
+            normal_targets=f(self.normal_targets, T, 3 * K),
+            fs_bodies=i(fs._bodies), fs_body_pos=i(fs._body_pos), fs_bid=i(fs.bid), fs_radius=f(fs._radius),
+            fs_local=f(fs.local), ground=f(self.ground), ground_margin=float(self.cfg.ground_margin),
+            ground_near=GROUND_NEAR, hull=pairs(self.hull), coll=pairs(self.coll), margin=f(self.margin),
+            coll_near=COLL_NEAR, obj_mocap=i(self.obj_mocap), obj_pos=f(self.obj_pos, -1, 3),
+            obj_quat=f(self.obj_quat, -1, 4), con_slots=[i(x) for x in c.slots],
+            con_tangent=[f(x, -1, 3) for x in c.tangent], con_tangent_next=[f(x, -1, 3) for x in c.tangent_next],
+            con_disp=[f(x, -1) for x in c.disp], con_w=[f(x) for x in self.con_w],
+            con_full=[np.ascontiguousarray(x, dtype=bool) for x in self.con_full], con_delta=float(self.con_delta))
 
     # ------------------------------------------------------------------------------------- evaluation
 
@@ -334,6 +365,15 @@ class Solver:
         gradient of tracking plus the step damping ``0.5 W_DAMP |dq|^2`` (Hessian W_DAMP I, no gradient).
         """
         m, d, cfg = self.model, self.data, self.cfg
+        if self.engine is not None:
+            p_s, r_s, n_s, h, gs, gp, gd, gg, point, normal, hull_d, dist, *lin = self.engine.frame(
+                t, np.ascontiguousarray(qt, dtype=np.float64), with_jac, float(coll_cutoff))
+            fr = FrameLin(p_s=p_s, r_s=r_s, n_s=n_s, gp=GroundPairs(h, gs, gp, gd, gg), point=point, normal=normal,
+                          hull_d=hull_d, dist=dist)
+            if with_jac:
+                fr.hull_near, fr.hull_g, fr.grad, jacp, jacr, xmat, fr.H, fr.g = lin
+                fr.bj = kin.BodyJacobians(jacp, jacr, xmat)
+            return fr
         self.pose(t, qt)
         bj = kin.body_jacobians(m, d) if with_jac else None
         xpos, xmat = d.xpos, d.xmat.reshape(-1, 3, 3)
@@ -344,7 +384,7 @@ class Solver:
         res_n = (n_s[self.nmask] - self.normal_targets[t][self.nmask]) * self.sqrtwn
         gp = self.floor_samples.heights(xpos, xmat, self.cfg.ground_margin + GROUND_NEAR)
         rec = self.hull.query(m, d, self.cfg.ground_margin + GROUND_NEAR)
-        fr = FrameLin(p_s=p_s, n_s=n_s, gp=gp, point=0.5 * float(np.sum(res_p * res_p)),
+        fr = FrameLin(p_s=p_s, r_s=r_s, n_s=n_s, gp=gp, point=0.5 * float(np.sum(res_p * res_p)),
                       normal=0.5 * float(np.sum(res_n * res_n)), hull_d=rec.dist)
         E, gap = None, ()
         if self.mesh is not None:
@@ -376,7 +416,7 @@ class Solver:
             Jn = (kin.normal_jacobians(bj, self.slot_bid[self.nmask], n_s[self.nmask]) * self.sqrtwn).reshape(-1, nv)
             H += Jn.T @ Jn
             g += Jn.T @ res_n.ravel()
-        fr.bj, fr.J_s, fr.H, fr.g = bj, J_s, H, g
+        fr.bj, fr.H, fr.g = bj, H, g
         return fr
 
     def trial_rows(self, t: int, q_trial: np.ndarray,
@@ -624,12 +664,14 @@ class Solver:
         r = self.contact.residual(t - 1, p_prev, p_s).ravel()
         return (r, *contacts.huber(r, self.con_w[t - 1], self.con_delta))
 
-    def contact_jacobian(self, t: int, J: np.ndarray, later: bool) -> np.ndarray:
-        """(rows, nv) rows of the slot point Jacobians ``J`` (K, 3, nv) of frame t-1 (``later`` False) or t (True) for
-        the contact rows of the interval t-1 -> t: two per contact slot, along its row directions at that frame."""
+    def contact_jacobian(self, t: int, fr: FrameLin, later: bool) -> np.ndarray:
+        """(rows, nv) rows of the slot point Jacobians of the linearised frame ``fr``, frame t-1 (``later`` False) or
+        t (True), for the contact rows of the interval t-1 -> t: two per contact slot, along its row directions at
+        that frame."""
         c = self.contact
-        dirs = c.tangent_next[t - 1] if later else c.tangent[t - 1]
-        return np.einsum("kij,kjv->kiv", dirs, J[c.slots[t - 1]]).reshape(-1, self.nv)
+        ks, dirs = c.slots[t - 1], (c.tangent_next[t - 1] if later else c.tangent[t - 1])
+        return np.einsum("kij,kjv->kiv", dirs, kin.point_jacobians(fr.bj, self.slot_bid[ks], fr.r_s[ks])
+                         ).reshape(-1, self.nv)
 
     def _pass(self, q: np.ndarray, with_jac: bool, delta: float,
               coll_cutoff: float) -> tuple[list[ocp.Stage] | None, np.ndarray, Terms]:
@@ -651,7 +693,9 @@ class Solver:
         dqh = np.diff(qh, axis=0)
         vel = self.velocity_violation(dqh)
         terms.vel_sum, terms.vel_max = float(vel.sum()), float(vel.max(initial=0.0))
-        prev_p = prev_J = None
+        if self.engine is not None:
+            return self._engine_pass(q, with_jac, delta, coll_cutoff, terms, c, g_rot, qh, dqh)
+        prev_p = prev_fr = None
         margin_near = self.margin + COLL_NEAR   # pairs within this of the linearisation point get a row
         for t in range(T):
             fr = self.frame(t, q[t], with_jac, coll_cutoff=coll_cutoff)
@@ -680,14 +724,13 @@ class Solver:
             if not with_jac:
                 continue
             # ---- linearisation
-            J_s = fr.J_s
             if n_con:
                 st_prev = stages[t - 1]
                 # Gauss-Newton model of the Huber cost of r(dq) = r_con - (C dq_t + D dq_{t+1})
-                st_prev.con_C = -self.contact_jacobian(t, prev_J, False)
-                st_prev.con_D = self.contact_jacobian(t, J_s, True)
+                st_prev.con_C = -self.contact_jacobian(t, prev_fr, False)
+                st_prev.con_D = self.contact_jacobian(t, fr, True)
                 st_prev.con_grad, st_prev.con_curv = hg, hc
-            prev_J = J_s
+            prev_fr = fr
             lb, ub = self.hinge_box(qh[t])
             C_ground, l_ground, rows = self.ground_rows(fr, *ocp.box(lb, ub, delta))
             terms.n_ground_rows += len(l_ground)
@@ -701,6 +744,42 @@ class Solver:
                                     C_coll=C_coll, l_coll=l_coll, w_coll=np.full(len(l_coll), cfg.w_coll),
                                     vel_lo=vel_lo, vel_hi=vel_hi, C_ten=C_ten, l_ten=l_ten))
             self.row_ids[t] = rows._replace(pair=np.flatnonzero(active))
+        return stages, c, terms
+
+    def _engine_pass(self, q, with_jac, delta, coll_cutoff, terms, c, g_rot, qh, dqh):
+        """``_pass`` from the frames on (``_fast.Engine.pass_``, every core)."""
+        T, nv = self.T, self.nv
+        lb, ub = np.full((T, nv), -np.inf), np.full((T, nv), np.inf)
+        lb[:, self.hinge_dof], ub[:, self.hinge_dof] = self.hinge_lo - qh, self.hinge_hi - qh
+        o = self.engine.pass_(np.ascontiguousarray(q, dtype=np.float64), with_jac, float(delta), float(coll_cutoff),
+                              lb, ub)
+        terms.point, terms.normal = float(o["point"].sum()), float(o["normal"].sum())
+        terms.ground_sum, terms.ground_max = float(o["ground_sum"].sum()), float(o["ground_max"].max())
+        terms.coll_sum, terms.coll_max = float(o["coll_sum"].sum()), float(o["coll_max"].max())
+        terms.coll_min_dist, terms.frame_coll = min(coll_cutoff, float(o["coll_min"].min())), o["coll_sum"]
+        terms.contact_sum, terms.contact_cost = float(o["contact_sum"].sum()), float(o["contact_cost"].sum())
+        terms.contact_max = float(o["contact_max"].max(initial=0.0))
+        if not with_jac:
+            return None, c, terms
+        H, g = o["H"].reshape(T, nv, nv), o["g"]
+        g[:, ROOT_ROT] += g_rot
+        go, co, no = o["ground_off"], o["coll_off"], o["con_off"]
+        so, ho, vo = o["sample_off"], o["hull_off"], o["covered_off"]
+        ten_l = self.ten_b - qh @ self.ten_Ah.T
+        stages = []
+        for t in range(T):
+            con = (None,) * 4 if t == T - 1 or no[t + 1] == no[t] else tuple(
+                o[k][no[t]:no[t + 1]] for k in ("con_C", "con_D", "con_grad", "con_curv"))
+            vel = (None, None) if t == T - 1 else (-self.vmax_frame - dqh[t], self.vmax_frame - dqh[t])
+            stages.append(ocp.Stage(
+                H=H[t], g=g[t], lb=lb[t], ub=ub[t], C_ground=o["C_ground"][go[t]:go[t + 1]],
+                l_ground=o["l_ground"][go[t]:go[t + 1]], C_coll=o["C_coll"][co[t]:co[t + 1]],
+                l_coll=o["l_coll"][co[t]:co[t + 1]], w_coll=np.full(co[t + 1] - co[t], self.cfg.w_coll),
+                vel_lo=vel[0], vel_hi=vel[1], con_C=con[0], con_D=con[1], con_grad=con[2], con_curv=con[3],
+                C_ten=self.ten_A, l_ten=ten_l[t]))
+            self.row_ids[t] = RowIds(o["sample"][so[t]:so[t + 1]], o["pair"][co[t]:co[t + 1]],
+                                     o["hull"][ho[t]:ho[t + 1]], o["covered"][vo[t]:vo[t + 1]])
+        terms.n_ground_rows, terms.n_coll_rows = int(go[-1]), int(co[-1])
         return stages, c, terms
 
     def evaluate(self, q: np.ndarray, coll_cutoff: float = collision.DISTMAX) -> Terms:

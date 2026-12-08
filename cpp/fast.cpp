@@ -291,6 +291,9 @@ class BandQp {
 
 }  // namespace
 
+void bind_engine(nb::module_ &m);   // engine.cpp
+
 NB_MODULE(_fast, m) {
   nb::class_<BandQp>(m, "BandQp").def(nb::init<>()).def("solve", &BandQp::solve);
+  bind_engine(m);
 }

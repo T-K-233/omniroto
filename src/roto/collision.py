@@ -151,6 +151,8 @@ class CollisionPairs:
         self._gp_count = np.bincount(gp_pair, minlength=len(self.body_pairs))
         self._gp_start = np.cumsum(self._gp_count) - self._gp_count
         swap = model.geom_type[gp_a] > model.geom_type[gp_b]   # call order: lower geom type first
+        self.flat = dict(gp_a=gp_a, gp_b=gp_b, gp_pair=gp_pair, gp_swap=swap, gp_start=self._gp_start,
+                         gp_count=self._gp_count, body_pairs=self.body_pairs.reshape(-1, 2))   # for _fast.Engine
         self._pairs = _core.Pairs(   # per geom the bounding radius and the box centre and half sizes
             gp_a, gp_b, gp_pair, swap, self._gp_start, self._gp_count, np.asarray(model.geom_rbound, dtype=float),
             np.ascontiguousarray(model.geom_aabb[:, :3], dtype=float),
