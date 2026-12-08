@@ -20,7 +20,7 @@ from typing import NamedTuple
 import mujoco
 import numpy as np
 
-from .. import _core, _fast, collision, kin, ocp
+from .. import _core, _fast, collision, hull, kin, ocp
 from . import contacts, mesh, objects, warm
 from .config import (
     DELTA_MAX,
@@ -324,7 +324,7 @@ class Solver:
         self.row_ids = [None] * self.T  # RowIds of the stages of the last assembly, with the rows added since
         self._frame_dist = [[] for _ in range(self.T)]   # per frame: the last FRAME_KEEP (pose bytes, PoseDistances)
         self.hp_cache = ocp.HpipmCache()
-        self.engine = None if self.mesh is not None or self.gap is not None else _fast.Engine(self.engine_settings())
+        self.engine = _fast.Engine(self.engine_settings())
 
     def engine_settings(self) -> dict:
         """The fields of ``_fast.Engine``: the constant arrays of the frame evaluation, float64 or int64."""
@@ -339,7 +339,19 @@ class Solver:
         def pairs(cp):
             return {k: np.ascontiguousarray(v, dtype=bool if k == "gp_swap" else np.int64) for k, v in cp.flat.items()}
 
+        gap = []
+        for rows in self.gap or ():   # per frame: entry objects, slot offsets, slots and per slot w, target, coef
+            n = [len(r[1]) for r in rows]
+            per = [np.concatenate([np.broadcast_to(np.asarray(x, dtype=float), k) for x, k in zip(col, n)] or [[]])
+                   for col in ([r[2] for r in rows], [r[3] for r in rows],
+                               [r[4] if r[0] < 0 else 0.0 for r in rows])]
+            gap.append((i([r[0] for r in rows]), i(np.r_[0, np.cumsum(n)]),
+                        i(np.concatenate([r[1] for r in rows] or [[]])), *(f(x) for x in per)))
+        mesh_L = [] if self.mesh is None else [(i(L.indptr), i(L.indices), f(L.data)) for L in self.mesh.L]
         return dict(
+            w_mesh=0.0 if self.mesh is None else float(self.cfg.w_mesh), mesh=mesh_L,
+            mesh_sel=i([] if self.mesh is None else self.mesh.sel), gap=gap, prune_tol=hull.PRUNE_TOL,
+            calm=[(*(f(a) for a in o.hull._faces), f(o.pos, -1, 3), f(o.rot, -1, 9)) for o in self.calm or ()],
             model=self.model._address, T=T, threads=int(os.environ.get("ROTO_THREADS", 16)), w_damp=W_DAMP,
             slot_bid=i(self.slot_bid), slot_local=f(self.slot_local), slot_nlocal=f(self.slot_nlocal),
             widx=i(np.flatnonzero(self.wmask)), nidx=i(np.flatnonzero(self.nmask)),
@@ -366,10 +378,10 @@ class Solver:
         """
         m, d, cfg = self.model, self.data, self.cfg
         if self.engine is not None:
-            p_s, r_s, n_s, h, gs, gp, gd, gg, point, normal, hull_d, dist, *lin = self.engine.frame(
+            p_s, r_s, n_s, h, gs, gp, gd, gg, point, normal, mesh_e, gap_e, hull_d, dist, *lin = self.engine.frame(
                 t, np.ascontiguousarray(qt, dtype=np.float64), with_jac, float(coll_cutoff))
             fr = FrameLin(p_s=p_s, r_s=r_s, n_s=n_s, gp=GroundPairs(h, gs, gp, gd, gg), point=point, normal=normal,
-                          hull_d=hull_d, dist=dist)
+                          mesh=mesh_e, gap=gap_e, hull_d=hull_d, dist=dist)
             if with_jac:
                 fr.hull_near, fr.hull_g, fr.grad, jacp, jacr, xmat, fr.H, fr.g = lin
                 fr.bj = kin.BodyJacobians(jacp, jacr, xmat)
@@ -754,6 +766,7 @@ class Solver:
         o = self.engine.pass_(np.ascontiguousarray(q, dtype=np.float64), with_jac, float(delta), float(coll_cutoff),
                               lb, ub)
         terms.point, terms.normal = float(o["point"].sum()), float(o["normal"].sum())
+        terms.mesh, terms.gap = float(o["mesh"].sum()), float(o["gap"].sum())
         terms.ground_sum, terms.ground_max = float(o["ground_sum"].sum()), float(o["ground_max"].max())
         terms.coll_sum, terms.coll_max = float(o["coll_sum"].sum()), float(o["coll_max"].max())
         terms.coll_min_dist, terms.frame_coll = min(coll_cutoff, float(o["coll_min"].min())), o["coll_sum"]

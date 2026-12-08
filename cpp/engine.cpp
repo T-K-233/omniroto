@@ -12,6 +12,7 @@
 #include <omp.h>
 
 #include "bind.hpp"
+#include "hull.hpp"
 
 namespace {
 
@@ -219,7 +220,7 @@ struct Frame {
   VectorXd h;                      // ground distance of every floor sample
   VecI gs, gp;                     // the (sample, box) pairs within reach
   std::vector<double> gd, gg;      // their distances and gradients (3 each)
-  double point = 0, normal = 0;
+  double point = 0, normal = 0, mesh = 0, gap = 0;
   PoseDist hull, coll;
   std::vector<double> jacp, jacr;  // (nbody, 3, nv)
   MatrixXd H;
@@ -229,7 +230,10 @@ struct Frame {
 struct Ctx {
   mjData *d = nullptr;
   Frame f;
-  std::vector<double> tmp;
+  std::vector<double> tmp, planes;
+  Mat3 E, gap_n;                   // mesh residuals; per gap slot its row direction
+  std::vector<double> gap_g, gap_c;   // per gap row its Huber gradient and curvature
+  RowMat J, JE;
   std::vector<Eigen::Matrix<double, 6, 6>> M6;   // per body, the Gauss-Newton block of its slots
   std::vector<Eigen::Matrix<double, 6, 1>> g6;
 };
@@ -267,6 +271,23 @@ class Engine {
       con_full_.push_back(full);
     }
     con_delta_ = nb::cast<double>(s["con_delta"]);
+    w_mesh_ = nb::cast<double>(s["w_mesh"]);
+    mesh_sel_ = vec<int64_t>(s["mesh_sel"]);
+    for (nb::handle h : nb::cast<nb::list>(s["mesh"])) {
+      nb::tuple L = nb::cast<nb::tuple>(h);
+      mesh_.push_back({vec<int64_t>(L[0]), vec<int64_t>(L[1]), vec<double>(L[2])});
+    }
+    for (nb::handle h : nb::cast<nb::list>(s["gap"])) {
+      nb::tuple g = nb::cast<nb::tuple>(h);
+      gap_.push_back({vec<int64_t>(g[0]), vec<int64_t>(g[1]), vec<int64_t>(g[2]), vec<double>(g[3]), vec<double>(g[4]),
+                      vec<double>(g[5])});
+    }
+    for (nb::handle h : nb::cast<nb::list>(s["calm"])) {
+      nb::tuple o = nb::cast<nb::tuple>(h);
+      calm_.push_back({vec<double>(o[0]), vec<double>(o[1]), vec<double>(o[2]), vec<double>(o[3]), vec<double>(o[4]),
+                       mat(o[5], 3), mat(o[6], 9)});
+    }
+    prune_tol_ = nb::cast<double>(s["prune_tol"]);
     const int n = std::max(1, std::min(omp_get_max_threads(), nb::cast<int>(s["threads"])));
     ctx_.resize(size_t(n));
     for (Ctx &c : ctx_) c.d = mj_makeData(m_), c.tmp.resize(size_t(nv_));
@@ -288,7 +309,7 @@ class Engine {
     out.append(arr(f.h.data(), {size_t(f.h.size())}));
     out.append(to_array(f.gs, {n})), out.append(to_array(f.gp, {n}));
     out.append(to_array(f.gd, {n})), out.append(to_array(f.gg, {n, 3}));
-    out.append(f.point), out.append(f.normal);
+    out.append(f.point), out.append(f.normal), out.append(f.mesh), out.append(f.gap);
     out.append(arr(f.hull.dist.data(), {hull_.size()})), out.append(arr(f.coll.dist.data(), {P}));
     if (with_jac) {
       VecI near = hull_near(f);
@@ -314,7 +335,7 @@ class Engine {
     const long T = long(q.shape(0)), nq = long(q.shape(1)), nv = nv_;
     if (T != T_ || nq != m_->nq) throw nb::value_error("Engine.pass: q is not (T, nq)");
     struct Out {
-      double point, normal, gsum, gmax, csum, cmax, cmin;
+      double point, normal, mesh, gap, gsum, gmax, csum, cmax, cmin;
       RowMat Cg, Cc, conC, conD;
       VectorXd lg, lc, aP, aN, H, g;
       VecI sample, hull, covered, pairs;
@@ -328,7 +349,7 @@ class Engine {
         eval(c, int(t), q.data() + t * nq, with_jac, cutoff);
         const Frame &f = c.f;
         Out &x = o[size_t(t)];
-        x.point = f.point, x.normal = f.normal;
+        x.point = f.point, x.normal = f.normal, x.mesh = f.mesh, x.gap = f.gap;
         x.gsum = 0.0, x.gmax = 0.0;
         auto ground = [&](double h) {
           const double v = std::max(ground_margin_ - h, 0.0);
@@ -413,6 +434,7 @@ class Engine {
       out[name] = a;
     };
     column("point", &Out::point), column("normal", &Out::normal), column("ground_sum", &Out::gsum);
+    column("mesh", &Out::mesh), column("gap", &Out::gap);
     column("ground_max", &Out::gmax), column("coll_sum", &Out::csum), column("coll_max", &Out::cmax);
     column("coll_min", &Out::cmin);
     size_t nc = 0;
@@ -548,6 +570,61 @@ class Engine {
       M6[size_t(b)].bottomRightCorner<3, 3>() += wn * (n.squaredNorm() * Eigen::Matrix3d::Identity() - n * n.transpose());
       g6[size_t(b)].tail<3>() += wn * n.cross(e);
     }
+    // interaction mesh: E = L (p - target) over its slots
+    f.mesh = 0.0;
+    if (w_mesh_ > 0.0) {
+      const Csr &L = mesh_[size_t(t)];
+      const long R = long(L.ptr.size()) - 1;
+      c.E.resize(R, 3);
+      for (long r = 0; r < R; r++) {
+        Row3 e = Row3::Zero();
+        for (int64_t k = L.ptr[size_t(r)]; k < L.ptr[size_t(r) + 1]; k++) {
+          const int64_t j = mesh_sel_[size_t(L.idx[size_t(k)])];
+          e += L.val[size_t(k)] * (f.p.row(j) - tg.row(j));
+        }
+        c.E.row(r) = e;
+      }
+      f.mesh = 0.5 * w_mesh_ * c.E.squaredNorm();
+    }
+    // gap rows (objects.gap_cost): per entry one row over its slots (ground) or one row per slot (object)
+    f.gap = 0.0;
+    if (!gap_.empty()) {
+      const Gap &G = gap_[size_t(t)];
+      c.gap_n.resize(long(G.slot.size()), 3);
+      c.gap_g.clear(), c.gap_c.clear();
+      for (size_t e = 0; e < G.obj.size(); e++) {
+        const size_t k0 = size_t(G.off[e]), k1 = size_t(G.off[e + 1]);
+        double hg, hc;
+        if (G.obj[e] < 0) {
+          double dist = 0.0;
+          for (size_t k = k0; k < k1; k++) {
+            double best = INFINITY, dd, g[3], gb[3] = {0, 0, 0};
+            for (long b = 0; b < boxes_.rows(); b++) {
+              box_distance(f.p.row(G.slot[k]).data(), boxes_.row(b).data(), dd, g);
+              if (dd < best) best = dd, std::copy_n(g, 3, gb);
+            }
+            dist += G.coef[k] * best;
+            c.gap_n.row(long(k)) = G.coef[k] * Map<const Row3>(gb);
+          }
+          f.gap += huber(dist - G.target[k0], G.w[k0], con_delta_, hg, hc);
+          c.gap_g.push_back(hg), c.gap_c.push_back(hc);
+          continue;
+        }
+        const Calm &o = calm_[size_t(G.obj[e])];
+        Map<const Eigen::Matrix<double, 3, 3, Eigen::RowMajor>> Ro(o.rot.row(t).data());
+        c.planes.resize(o.off.size());
+        for (size_t k = k0; k < k1; k++) {
+          const Vector3d x = Ro.transpose() * (f.p.row(G.slot[k]) - o.pos.row(t)).transpose();
+          double nl[3];
+          const double dist = roto::hull_distance(x.data(), o.off.size(), o.nrm.data(), o.off.data(), o.tri.data(),
+                                                  o.centre.data(), o.radius.data(), INFINITY, prune_tol_,
+                                                  c.planes.data(), nl);
+          c.gap_n.row(long(k)) = (Ro * Map<const Vector3d>(nl)).transpose();
+          f.gap += huber(dist - G.target[k], G.w[k], con_delta_, hg, hc);
+          c.gap_g.push_back(hg), c.gap_c.push_back(hc);
+        }
+      }
+    }
     // ground: floor samples and hull pairs within reach
     const double reach = ground_margin_ + ground_near_;
     ground_query(d, reach, f);
@@ -579,6 +656,36 @@ class Engine {
       J6.bottomRows(3) = Map<const RowMat>(f.jacr.data() + b * 3 * nv, 3, nv);
       f.H.noalias() += J6.transpose() * (M6[size_t(b)] * J6);
       f.g.noalias() += J6.transpose() * g6[size_t(b)];
+    }
+    auto slot_row = [&](long k, const Vector3d &u, double *out) {
+      const int64_t b = slot_bid_[size_t(k)];
+      point_row(f.jacp.data() + b * 3 * nv, f.jacr.data() + b * 3 * nv, nv, f.r.row(k).transpose(), u, out);
+    };
+    if (w_mesh_ > 0.0) {   // Gauss-Newton model of the mesh energy: E(dq) = E + L J dq
+      const Csr &L = mesh_[size_t(t)];
+      const long M = long(mesh_sel_.size()), R = long(L.ptr.size()) - 1;
+      c.J.resize(3 * M, nv), c.JE.setZero(3 * R, nv);
+      for (long j = 0; j < M; j++)
+        for (int a = 0; a < 3; a++) slot_row(mesh_sel_[size_t(j)], Vector3d::Unit(a), c.J.row(3 * j + a).data());
+      for (long r = 0; r < R; r++)
+        for (int64_t k = L.ptr[size_t(r)]; k < L.ptr[size_t(r) + 1]; k++)
+          c.JE.middleRows(3 * r, 3).noalias() += L.val[size_t(k)] * c.J.middleRows(3 * L.idx[size_t(k)], 3);
+      f.H.noalias() += w_mesh_ * (c.JE.transpose() * c.JE);
+      f.g.noalias() += w_mesh_ * (c.JE.transpose() * Map<const VectorXd>(c.E.data(), 3 * R));
+    }
+    if (!gap_.empty() && !c.gap_g.empty()) {   // Huber model of the gap rows, as the contact rows
+      const Gap &G = gap_[size_t(t)];
+      c.J.setZero(long(c.gap_g.size()), nv);
+      long row = 0;
+      for (size_t e = 0; e < G.obj.size(); e++)
+        for (int64_t k = G.off[e]; k < G.off[e + 1]; k++) {
+          slot_row(G.slot[size_t(k)], c.gap_n.row(k).transpose(), c.tmp.data());
+          c.J.row(row) += Map<const Eigen::RowVectorXd>(c.tmp.data(), nv);
+          if (G.obj[e] >= 0 || k + 1 == G.off[e + 1]) row++;
+        }
+      Map<const VectorXd> hg(c.gap_g.data(), row), hc(c.gap_c.data(), row);
+      f.H.noalias() += c.J.transpose() * (hc.asDiagonal() * c.J);
+      f.g.noalias() += c.J.transpose() * hg;
     }
   }
 
@@ -703,6 +810,18 @@ class Engine {
     return keep;
   }
 
+  struct Csr {
+    VecI ptr, idx;
+    std::vector<double> val;
+  };
+  struct Gap {   // the gap rows of a frame: per entry its object (-1: the ground) and slots off[e] .. off[e + 1]
+    VecI obj, off, slot;
+    std::vector<double> w, target, coef;
+  };
+  struct Calm {   // an object at its filtered poses: the faces of its hull, pos (T, 3), rot (T, 9)
+    std::vector<double> nrm, off, tri, centre, radius;
+    RowMat pos, rot;
+  };
   struct Kept {
     VectorXd q;
     PoseDist rec;
@@ -720,6 +839,11 @@ class Engine {
   std::vector<RowMat> con_tan_, con_tan_next_;
   std::vector<VectorXd> con_disp_, con_w_;
   std::vector<std::vector<char>> con_full_;
+  double w_mesh_ = 0, prune_tol_ = 0;
+  VecI mesh_sel_;
+  std::vector<Csr> mesh_;
+  std::vector<Gap> gap_;
+  std::vector<Calm> calm_;
   std::vector<Ctx> ctx_;
   std::vector<std::array<Kept, 2>> cache_;
 };
