@@ -204,7 +204,7 @@ class BandQp {
       const double now = omp_get_wtime();
       sec[k] += now - clock, clock = now;
     };
-    const int nt = T >= 16 ? std::max(2, std::min(threads, T / 64)) : 1;
+    const int nt = T >= 16 ? std::max(std::min(2, threads), std::min(threads, T / 64)) : 1;
     const bool smooth = lam && T > 2;
     PD_.resize(size_t(T)), PE_.resize(size_t(std::max(T - 1, 0))), pe_dense_.assign(size_t(T), 0);
     VectorXd q(N), b = VectorXd::Zero(m), w(nS);
@@ -606,7 +606,7 @@ class BandQp {
         if (t >= 1)
           for (int j = 0; j < 2 * nh; j++) {
             const size_t v = at[t - 1] + size_t(2 * n + j);
-            k.p0[j] = cr[v] / tt[v], k.p1[j] = 1.0 / tt[v];
+            k.p0[j] = dz[v] * dt[v] / tt[v], k.p1[j] = 1.0 / tt[v];
           }
         double *g0t = g0.data() + size_t(t) * n, *g1t = g1.data() + size_t(t) * n;
         std::fill_n(g0t, n, 0.0), std::fill_n(g1t, n, 0.0);

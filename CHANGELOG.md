@@ -38,7 +38,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - The engine runs the threads it is given (`ROTO_THREADS`) where `OMP_NUM_THREADS` is lower, and takes more between
   calls (`Engine.set_threads`). roto sets `GOMP_SPINCOUNT=30000` in place of `OMP_WAIT_POLICY=passive`: idle threads
   spin about 0.3 ms between loops, and a clip on 16 threads solves in 0.57 of the time. The loops of a step QP run
-  on one thread per 64 frames.
+  on one thread per 64 frames, two at least when the engine has two.
 - `collision.tree_pairs` and `retarget.qa.hull_points` are computed once per model object (`kin.per_model`), with
   read-only arrays.
 - The locked pass of the warm start runs with the other two: it follows the pass in time order and starts at the
