@@ -8,7 +8,7 @@
 #include <numeric>
 #include <vector>
 
-#include <Eigen/Dense>
+#include <immintrin.h>
 
 #include "fp.hpp"
 
@@ -17,8 +17,8 @@ namespace roto {
 using fp::dot3_row;
 
 // hull.closest_on_triangles for one point p and triangle (a, b, c): Voronoi regions tested in the order of the
-// np.where cascade, a later region winning.
-inline void closest(const double *p, const double *a, const double *b, const double *c, double *out) {
+// np.where cascade, a later region winning -> whether the nearest point is in the open triangle.
+inline bool closest(const double *p, const double *a, const double *b, const double *c, double *out) {
   double ab[3], ac[3], ap[3], bp[3], cp[3];
   for (int k = 0; k < 3; k++) {
     ab[k] = b[k] - a[k];
@@ -48,7 +48,9 @@ inline void closest(const double *p, const double *a, const double *b, const dou
   } else {   // face
     double den = (va + vb) + vc, s = vb / den, t = vc / den;
     for (int k = 0; k < 3; k++) out[k] = (a[k] + ab[k] * s) + ac[k] * t;
+    return true;
   }
+  return false;
 }
 
 inline double gap(const double *p, const double *q) {   // np.linalg.norm(q - p, axis=1) of one row
@@ -64,18 +66,25 @@ struct HullTree {
     int left, first, count;   // children left and left + 1, or the triangles order[first .. first + count)
   };
   std::vector<double> nrm, off, tri, nx, ny, nz;   // nx, ny, nz: the columns of nrm
+  std::vector<double> box;                         // per triangle its bounding box, lo then hi
   std::vector<Node> nodes;
   std::vector<int> order;
 
   HullTree() = default;
   // nrm (F, 3), off (F), tri (F, 3, 3): the unit outward normals, offsets and triangles of the faces
   HullTree(std::vector<double> nrm_, std::vector<double> off_, std::vector<double> tri_)
-      : nrm(std::move(nrm_)), off(std::move(off_)), tri(std::move(tri_)), order(off.size()) {
-    for (size_t f = 0; f < off.size(); f++) nx.push_back(nrm[3 * f]), ny.push_back(nrm[3 * f + 1]), nz.push_back(nrm[3 * f + 2]);
+      : nrm(std::move(nrm_)), off(std::move(off_)), tri(std::move(tri_)) {
+    for (size_t f = 0; f < off.size(); f++) {
+      nx.push_back(nrm[3 * f]), ny.push_back(nrm[3 * f + 1]), nz.push_back(nrm[3 * f + 2]);
+      const double *v = tri.data() + 9 * f;
+      for (int a = 0; a < 3; a++) box.push_back(std::min({v[a], v[3 + a], v[6 + a]}));
+      for (int a = 0; a < 3; a++) box.push_back(std::max({v[a], v[3 + a], v[6 + a]}));
+    }
+    order.resize(off.size());
     std::iota(order.begin(), order.end(), 0);
-    nodes.reserve(2 * off.size() + 1);
+    nodes.reserve(2 * order.size() + 1);
     nodes.emplace_back();
-    split(0, 0, int(off.size()));
+    split(0, 0, int(order.size()));
   }
 
   void split(int at, int first, int count) {
@@ -103,43 +112,76 @@ struct HullTree {
     nodes[at] = n;
   }
 
+  // n_f . p + off_f of the face f.
+  double plane(const double *p, size_t f) const {
+    return std::fma(nx[f], p[0], std::fma(ny[f], p[1], std::fma(nz[f], p[2], off[f])));
+  }
+
+  // The largest plane value of p -> its first plane k. Two passes, four planes at a time with the same operations:
+  // the largest value, then the first plane that has it.
+  double planes(const double *p, size_t &k) const {
+    const long F = long(off.size());
+    const __m256d px = _mm256_set1_pd(p[0]), py = _mm256_set1_pd(p[1]), pz = _mm256_set1_pd(p[2]);
+    auto four = [&](long i) {
+      return _mm256_fmadd_pd(_mm256_loadu_pd(nx.data() + i), px, _mm256_fmadd_pd(_mm256_loadu_pd(ny.data() + i), py,
+                 _mm256_fmadd_pd(_mm256_loadu_pd(nz.data() + i), pz, _mm256_loadu_pd(off.data() + i))));
+    };
+    __m256d m0 = _mm256_set1_pd(-INFINITY), m1 = m0;
+    long i = 0;
+    for (; i + 8 <= F; i += 8) m0 = _mm256_max_pd(m0, four(i)), m1 = _mm256_max_pd(m1, four(i + 4));
+    if (i + 4 <= F) m0 = _mm256_max_pd(m0, four(i)), i += 4;
+    alignas(32) double lv[4];
+    _mm256_store_pd(lv, _mm256_max_pd(m0, m1));
+    double d = std::max(std::max(lv[0], lv[1]), std::max(lv[2], lv[3]));
+    for (; i < F; i++) d = std::max(d, plane(p, size_t(i)));
+    const __m256d dv = _mm256_set1_pd(d);
+    for (i = 0; i + 4 <= F; i += 4)
+      if (const int hit = _mm256_movemask_pd(_mm256_cmp_pd(four(i), dv, _CMP_EQ_OQ))) {
+        k = size_t(i) + size_t(__builtin_ctz(unsigned(hit)));
+        return d;
+      }
+    for (; i < F; i++)
+      if (plane(p, size_t(i)) == d) break;
+    k = size_t(i);
+    return d;
+  }
+
   // The signed distance of p, negative inside; nout (3): the unit normal of the nearest surface point. Inside or on
   // the hull it is the largest plane value, with the normal of that plane (the first of equal ones); a point whose
   // largest plane value is at least far keeps that value, a lower bound of its distance. Outside, the distance to the
-  // nearest triangle (of equally near ones the lowest index) and the direction from its nearest point.
+  // nearest triangle (of equally near ones the lowest index) and the direction from its nearest point. The largest
+  // plane value is at most the distance, so a point over the inside of the triangle of that plane is done.
   double distance(const double *p, double *nout, double far = INFINITY) const {
-    const long F = long(off.size());
-    using Arr = Eigen::Map<const Eigen::ArrayXd>;
-    static thread_local Eigen::ArrayXd v;   // the plane values, then the first largest (two loops the compiler vectorises)
-    v = Arr(nx.data(), F) * p[0] + Arr(ny.data(), F) * p[1] + Arr(nz.data(), F) * p[2] + Arr(off.data(), F);
-    const double d = v.maxCoeff();
-    const size_t k = size_t(std::find(v.data(), v.data() + F, d) - v.data());
+    size_t k;
+    const double d = planes(p, k);
     for (int a = 0; a < 3; a++) nout[a] = nrm[3 * k + a];
     if (!(d > 0.0 && d < far)) return d;
-    auto bound = [&](const Node &n) {   // the squared distance of p to the box of n
+    auto away = [&](const double *lo, const double *hi) {   // the squared distance of p to a box
       double s = 0.0;
       for (int a = 0; a < 3; a++) {
-        const double e = std::max(std::max(n.lo[a] - p[a], p[a] - n.hi[a]), 0.0);
+        const double e = std::max(std::max(lo[a] - p[a], p[a] - hi[a]), 0.0);
         s += e * e;
       }
       return s;
     };
     double c[3], cp[3];   // from the triangle of the largest plane value
-    closest(p, tri.data() + 9 * k, tri.data() + 9 * k + 3, tri.data() + 9 * k + 6, c);
+    const bool over = closest(p, tri.data() + 9 * k, tri.data() + 9 * k + 3, tri.data() + 9 * k + 6, c);
     double best = gap(p, c);
     int stack[64], top = 0, face = int(k);
-    stack[top++] = 0;
+    if (!over) stack[top++] = 0;
     while (top) {
       const Node &n = nodes[stack[--top]];
-      if (bound(n) > best * best) continue;
+      if (away(n.lo, n.hi) > best * best) continue;
       for (int i = n.first; i < n.first + n.count; i++) {
         const int f = order[i];
+        if (f == int(k) || away(box.data() + 6 * f, box.data() + 6 * f + 3) > best * best) continue;
         closest(p, tri.data() + 9 * f, tri.data() + 9 * f + 3, tri.data() + 9 * f + 6, cp);
         const double e = gap(p, cp);
         if (e < best || (e == best && f < face)) best = e, face = f, c[0] = cp[0], c[1] = cp[1], c[2] = cp[2];
       }
       if (n.left < 0) continue;
-      const bool swap = bound(nodes[n.left]) < bound(nodes[n.left + 1]);   // the nearer child last, popped first
+      const Node &l = nodes[n.left], &r = nodes[n.left + 1];
+      const bool swap = away(l.lo, l.hi) < away(r.lo, r.hi);   // the nearer child last, popped first
       stack[top++] = n.left + (swap ? 1 : 0), stack[top++] = n.left + (swap ? 0 : 1);
     }
     if (best > 0.0)   // a point on the surface keeps the normal of its face plane

@@ -85,13 +85,13 @@ def test_hull_distance_is_the_least_triangle_distance(seed, monkeypatch):
     scan = np.linalg.norm(x[:, None] - near, axis=2).min(axis=1)
     inside = plane <= 0
     assert inside.sum() > 20 and (~inside).sum() > 500
-    assert np.array_equal(d[inside], plane[inside])
+    assert np.abs(d[inside] - plane[inside]).max() < 1e-15
     assert np.abs(d[~inside] - scan[~inside]).max() < 1e-12
     assert np.abs(np.linalg.norm(n, axis=1) - 1).max() < 1e-9
     far = float(np.median(plane))
     df, nf = h.signed_distance(x, far=far)
     cut = plane >= far
-    assert np.array_equal(df[cut], plane[cut]) and np.array_equal(df[~cut], d[~cut]) and np.all(df <= d + 1e-12)
+    assert np.abs(df[cut] - plane[cut]).max() < 1e-15 and np.array_equal(df[~cut], d[~cut]) and np.all(df <= d + 1e-12)
     assert np.array_equal(nf[~cut], n[~cut])
     monkeypatch.setenv("ROTO_THREADS", "4")
     for a, b in zip(h.signed_distance(x), (d, n)):

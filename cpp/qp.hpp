@@ -15,10 +15,13 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <stdexcept>
 #include <vector>
 
 #include <Eigen/Dense>
 #include <omp.h>
+
+#include "dense.hpp"
 
 namespace roto {
 
@@ -69,35 +72,37 @@ struct Band {
     D.resize(size_t(T)), E.resize(size_t(std::max(T - 1, 0))), F.resize(size_t(std::max(T - 2, 0)));
   }
 
-  // Frame t leaves the frames after it, up to top: E[t] and F[t] become its columns of the factor.
-  bool forward(int t) {
-    Eigen::LLT<Eigen::Ref<Eigen::MatrixXd>> llt(D[t]);
-    if (llt.info() != Eigen::Success) return false;
-    auto L = D[t].triangularView<Eigen::Lower>();
-    if (t + 1 < top) {
-      L.transpose().solveInPlace<Eigen::OnTheRight>(E[t]);
-      D[t + 1].selfadjointView<Eigen::Lower>().rankUpdate(E[t], -1.0);
+  // The frame of the block d leaves its two neighbours on one side: e and f, its blocks towards them (f a diagonal),
+  // become its columns of the factor (f upper triangular), and d1 -= e e', e1 -= f e', d2 -= f f'.
+  bool eliminate(Eigen::MatrixXd &d, Eigen::MatrixXd *e, Eigen::MatrixXd *f, Eigen::MatrixXd *d1, Eigen::MatrixXd *e1,
+                 Eigen::MatrixXd *d2) const {
+    const long N = n;
+    if (!dense::potrf_l(N, d.data(), N)) return false;
+    if (e) {
+      dense::trsm_rlt(N, N, d.data(), N, e->data(), N);
+      dense::syrk_ln(N, N, e->data(), N, d1->data(), N);
     }
-    if (t + 2 < top) {
-      L.transpose().solveInPlace<Eigen::OnTheRight>(F[t]);
-      E[t + 1].noalias() -= F[t].triangularView<Eigen::Upper>() * E[t].transpose();   // F[t]: a diagonal block
-      D[t + 2].selfadjointView<Eigen::Lower>().rankUpdate(F[t], -1.0);
+    if (f) {
+      dense::trsm_rlt(N, N, d.data(), N, f->data(), N, true);
+      dense::gemm_nt(N, N, N, f->data(), N, e->data(), N, e1->data(), N, true);
+      dense::syrk_ln(N, N, f->data(), N, d2->data(), N, true);
     }
     return true;
   }
 
-  // Frame t >= m + 2 leaves the frames before it: E[t - 1] and F[t - 2] become its rows of the factor.
+  // Frame t leaves the frames after it, up to top: E[t] and F[t] become its columns of the factor.
+  bool forward(int t) {
+    const bool e = t + 1 < top, f = t + 2 < top;
+    return eliminate(D[t], e ? &E[t] : nullptr, f ? &F[t] : nullptr, e ? &D[t + 1] : nullptr, f ? &E[t + 1] : nullptr,
+                     f ? &D[t + 2] : nullptr);
+  }
+
+  // Frame t >= m + 2 leaves the frames before it. The blocks of this half, E[t] from m + 1 and F[t] from m, hold
+  // their transposes, so the frame is eliminated as in the forward half; SE collects the transpose of its part of
+  // E[m].
   bool backward(int t) {
-    Eigen::LLT<Eigen::Ref<Eigen::MatrixXd>> llt(D[t]);
-    if (llt.info() != Eigen::Success) return false;
-    auto L = D[t].triangularView<Eigen::Lower>();
-    L.solveInPlace(E[t - 1]);
-    L.solveInPlace(F[t - 2]);
-    (t - 1 >= m + 2 ? D[t - 1] : S1).selfadjointView<Eigen::Lower>().rankUpdate(E[t - 1].transpose(), -1.0);
-    (t - 2 >= m + 2 ? D[t - 2] : t - 2 == m + 1 ? S1 : S0).selfadjointView<Eigen::Lower>().rankUpdate(
-        F[t - 2].transpose(), -1.0);
-    (t - 2 >= m + 1 ? E[t - 2] : SE).noalias() -= E[t - 1].transpose() * F[t - 2].triangularView<Eigen::Lower>();
-    return true;
+    return eliminate(D[t], &E[t - 1], &F[t - 2], t - 1 >= m + 2 ? &D[t - 1] : &S1, t - 2 >= m + 1 ? &E[t - 2] : &SE,
+                     t - 2 >= m + 2 ? &D[t - 2] : t - 2 == m + 1 ? &S1 : &S0);
   }
 
   // load_e(t), load_f(t): set E[t], F[t].
@@ -124,7 +129,7 @@ struct Band {
     if (!ok_a || !ok_b) return false;
     if (m < T) {
       D[m].triangularView<Eigen::Lower>() += S0;
-      E[m] += SE;
+      E[m] += SE.transpose();
       if (m + 1 < T) D[m + 1].triangularView<Eigen::Lower>() += S1;
     }
     for (int t = m; t < top; t++)
@@ -139,24 +144,27 @@ struct Band {
       if (t >= 1) X(t).noalias() -= E[t - 1] * X(t - 1);
       if (t >= 2) X(t).noalias() -= F[t - 2] * X(t - 2);
     };
-    auto up = [&](int t, int end) {   // the same frames, second sweep
-      if (t + 1 < end) X(t).noalias() -= E[t].transpose() * X(t + 1);
-      if (t + 2 < end) X(t).noalias() -= F[t].transpose() * X(t + 2);
+    auto up = [&](int t) {   // the same frames, second sweep
+      if (t + 1 < top) X(t).noalias() -= E[t].transpose() * X(t + 1);
+      if (t + 2 < top) X(t).noalias() -= F[t].transpose() * X(t + 2);
+    };
+    auto after = [&](int t) {   // the frames after t in the backward half, whose blocks hold their transposes
+      if (t + 1 < T && t + 1 >= m + 2) X(t).noalias() -= E[t] * X(t + 1);
+      if (t + 2 < T && t + 2 >= m + 2) X(t).noalias() -= F[t] * X(t + 2);
+    };
+    auto before = [&](int t) {   // the backward half, second sweep
+      X(t).noalias() -= E[t - 1].transpose() * X(t - 1);
+      X(t).noalias() -= F[t - 2].transpose() * X(t - 2);
     };
     auto lower = [&](int t) { D[t].triangularView<Eigen::Lower>().solveInPlace(X(t)); };
     auto upper = [&](int t) { D[t].triangularView<Eigen::Lower>().transpose().solveInPlace(X(t)); };
     const int nt = m < T ? threads : 1;
     both(nt, [&] { for (int t = 0; t < m; t++) down(t), lower(t); },
-         [&] { for (int t = T - 1; t >= m + 2; t--) up(t, T), lower(t); });
-    for (int t = m; t < top; t++) {
-      down(t);
-      if (t + 1 < T && t + 1 >= m + 2) X(t).noalias() -= E[t].transpose() * X(t + 1);
-      if (t + 2 < T) X(t).noalias() -= F[t].transpose() * X(t + 2);
-      lower(t);
-    }
-    for (int t = top - 1; t >= m; t--) up(t, top), upper(t);
-    both(nt, [&] { for (int t = m - 1; t >= 0; t--) up(t, top), upper(t); },
-         [&] { for (int t = m + 2; t < T; t++) down(t), upper(t); });
+         [&] { for (int t = T - 1; t >= m + 2; t--) after(t), lower(t); });
+    for (int t = m; t < top; t++) down(t), after(t), lower(t);
+    for (int t = top - 1; t >= m; t--) up(t), upper(t);
+    both(nt, [&] { for (int t = m - 1; t >= 0; t--) up(t), upper(t); },
+         [&] { for (int t = m + 2; t < T; t++) before(t), upper(t); });
   }
 };
 
@@ -252,6 +260,20 @@ class BandQp {
       w.segment(so[t], st[t].wsoft.size()) = st[t].wsoft;
     }
     scratch_.resize(size_t(nt));
+    // per frame and body block of J6: the count, then the columns that are not zero (ascending)
+    cols_.clear(), cols_at_.assign(size_t(T), 0);
+    long most_rows = 0;
+    for (int t = 0; t < T; t++) {
+      most_rows = std::max<long>(most_rows, st[t].hard.rows() + st[t].soft.rows());
+      cols_at_[size_t(t)] = cols_.size();
+      if (n > 64 && st[t].J6.rows()) throw std::invalid_argument("band_qp: rows by body need at most 64 steps a frame");
+      for (long b = 0; b < st[t].J6.rows() / 6; b++) {
+        const size_t at = cols_.size();
+        cols_.push_back(0);
+        for (int j = 0; j < n; j++)
+          if (!st[t].J6.block(6 * b, j, 6, 1).isZero(0.0)) cols_.push_back(j), cols_[at]++;
+      }
+    }
     // f(i, k) on the rows [i, i + k) of every row group of frame t; slack: with the rows s >= 0
     auto groups = [&](int t, auto &&f, bool slack) {
       f(size_t(t) * n, size_t(n)), f(oUb + size_t(t) * n, size_t(n));
@@ -360,33 +382,47 @@ class BandQp {
           if (t >= 1) Dt(i, i) += dvec[oVlo + size_t(t - 1) * nh + j] + dvec[oVhi + size_t(t - 1) * nh + j];
           if (t + 1 < T) Dt(i, i) += dvec[oVlo + size_t(t) * nh + j] + dvec[oVhi + size_t(t) * nh + j];
         }
-        if (const auto k = st[t].hard.rows()) {
-          w.rows = dvec.segment(oHard + ho[t], k).cwiseSqrt().asDiagonal() * st[t].hard;
-          Dt.selfadjointView<Eigen::Lower>().rankUpdate(w.rows.transpose());
+        // the rows as the columns of w.rows (n, k), scaled by the root of their weight: Dt += rows rows'
+        const long kh = st[t].hard.rows(), ks = st[t].soft.rows();
+        if (w.rows.rows() < most_rows || w.rows.cols() != n) w.rows.resize(most_rows, n);
+        if (kh) w.rows.topRows(kh) = dvec.segment(oHard + ho[t], kh).cwiseSqrt().asDiagonal() * st[t].hard;
+        if (ks) {
+          const auto d6 = dvec.segment(oSoft + so[t], ks).array();
+          const auto d7 = dvec.segment(m1 + so[t], ks).array();
+          w.rows.middleRows(kh, ks) = (d6 * d7 / (d6 + d7)).sqrt().matrix().asDiagonal() * st[t].soft;
         }
+        if (kh + ks) dense::syrk_ln(n, kh + ks, w.rows.data(), n, Dt.data(), n, false, true);
         if (const auto k = st[t].fW.rows()) {
+          // by body: Dt += J6_b' (sum_i d_i f_i f_i') J6_b on the dofs that move the body
           const long B = st[t].J6.rows() / 6;
           w.S6.assign(size_t(B), Eigen::Matrix<double, 6, 6>::Zero());
           for (long i = 0; i < k; i++) {
             const Eigen::Matrix<double, 6, 1> f = st[t].fW.row(i).transpose();
-            w.S6[size_t(st[t].fb[i])].noalias() += (dvec[oHard + ho[t] + st[t].hard.rows() + i] * f) * f.transpose();
+            w.S6[size_t(st[t].fb[i])].noalias() += (dvec[oHard + ho[t] + kh + i] * f) * f.transpose();
           }
+          const int *cols = cols_.data() + cols_at_[size_t(t)];
           for (long b = 0; b < B; b++) {
-            const auto Jb = st[t].J6.middleRows(6 * b, 6);
-            w.T6.noalias() = w.S6[size_t(b)] * Jb;
-            Dt.triangularView<Eigen::Lower>() += Jb.transpose() * w.T6;
+            const int nc = *cols++;
+            double jc[6 * 64], tc[6 * 64];
+            for (int a = 0; a < nc; a++) {
+              Eigen::Map<Eigen::Matrix<double, 6, 1>> col(jc + 6 * a);
+              col = st[t].J6.block(6 * b, cols[a], 6, 1);
+              Eigen::Map<Eigen::Matrix<double, 6, 1>>(tc + 6 * a).noalias() = w.S6[size_t(b)] * col;
+            }
+            for (int a = 0; a < nc; a++)
+              for (int c = 0; c <= a; c++) {
+                double v = 0.0;
+                for (int r = 0; r < 6; r++) v += jc[6 * a + r] * tc[6 * c + r];
+                Dt(cols[a], cols[c]) += v;
+              }
+            cols += nc;
           }
-        }
-        if (const auto k = st[t].soft.rows()) {
-          const auto d6 = dvec.segment(oSoft + so[t], k).array();
-          const auto d7 = dvec.segment(m1 + so[t], k).array();
-          w.rows = (d6 * d7 / (d6 + d7)).sqrt().matrix().asDiagonal() * st[t].soft;
-          Dt.selfadjointView<Eigen::Lower>().rankUpdate(w.rows.transpose());
         }
       });
       lap(0);
       auto load_e = [&](int t) {
-        M_.E[t] = PE_[t];
+        if (t > M_.m) M_.E[t] = PE_[t].transpose();   // the backward half keeps the transposes
+        else M_.E[t] = PE_[t];
         for (int j = 0; j < nh; j++)
           M_.E[t](hinge[j], hinge[j]) -= dvec[oVlo + size_t(t) * nh + j] + dvec[oVhi + size_t(t) * nh + j];
       };
@@ -474,12 +510,14 @@ class BandQp {
 
  private:
   struct Scratch {
-    RowMat rows, T6;
+    RowMat rows;
     Eigen::VectorXd u6;
     std::vector<Eigen::Matrix<double, 6, 6>> S6;
   };
   Band M_;
   std::vector<Eigen::MatrixXd> PD_, PE_;
+  std::vector<int> cols_;
+  std::vector<size_t> cols_at_;
   std::vector<Scratch> scratch_;
 };
 

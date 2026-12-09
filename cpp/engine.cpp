@@ -263,7 +263,7 @@ struct Ctx {
   long n_qp = 0, n_fail = 0, qp_iters = 0;
   double sec[8] = {0, 0, 0, 0, 0, 0, 0, 0};   // seconds in the parts of the frame evaluation and in the frame QP
   std::array<Kept, 2> scratch;
-  std::vector<double> tmp;
+  std::vector<double> tmp, off;
   Mat3 E, gap_n;                   // mesh residuals; per gap slot its row direction
   std::vector<double> gap_g, gap_c;   // per gap row its Huber gradient and curvature
   RowMat J, JE;
@@ -276,6 +276,11 @@ class Engine {
   explicit Engine(nb::dict s) {
     m_ = reinterpret_cast<const mjModel *>(nb::cast<uintptr_t>(s["model"]));
     nv_ = m_->nv, T_ = nb::cast<int>(s["T"]);
+    body_dofs_.assign(size_t(m_->nbody), {});
+    for (int j = 0; j < m_->nv; j++)   // a dof moves its body and the bodies under it
+      for (int b = 1; b < m_->nbody; b++)
+        for (int a = b; a > 0; a = m_->body_parentid[a])
+          if (a == m_->dof_bodyid[j]) body_dofs_[size_t(b)].push_back(j);
     slot_bid_ = vec<int64_t>(s["slot_bid"]);
     K_ = long(slot_bid_.size());
     slot_local_ = mat(s["slot_local"], 3), slot_nlocal_ = mat(s["slot_nlocal"], 3);
@@ -322,7 +327,7 @@ class Engine {
     }
     const int n = std::max(1, std::min(omp_get_max_threads(), nb::cast<int>(s["threads"])));
     ctx_.resize(size_t(n));
-    for (Ctx &c : ctx_) c.d = mj_makeData(m_), c.tmp.resize(size_t(2 * nv_));   // a row and its scratch
+    for (Ctx &c : ctx_) c.d = mj_makeData(m_), c.tmp.resize(size_t(12 * nv_));   // a row and its scratch, or two blocks of six rows
     cache_.assign(size_t(T_), {});
     hinge_q_ = vec<int64_t>(s["hinge_qpos"]), hinge_d_ = vec<int64_t>(s["hinge_dof"]);
     hinge_lo_ = dvec(s["hinge_lo"]), hinge_hi_ = dvec(s["hinge_hi"]), vmax_ = dvec(s["vmax_frame"]);
@@ -1574,14 +1579,18 @@ class Engine {
     if (w_mesh_ > 0.0) {
       const Csr &L = mesh_[size_t(t)];
       const long R = long(L.ptr.size()) - 1;
-      c.E.resize(R, 3);
+      const size_t M = mesh_sel_.size();
+      c.E.resize(R, 3), c.off.resize(3 * M);
+      for (size_t j = 0; j < M; j++)   // the slots of the mesh off their targets
+        for (int a = 0; a < 3; a++) c.off[3 * j + size_t(a)] = f.p(mesh_sel_[j], a) - tg(mesh_sel_[j], a);
+      double *E = c.E.data();
       for (long r = 0; r < R; r++) {
-        Row3 e = Row3::Zero();
+        double e0 = 0.0, e1 = 0.0, e2 = 0.0;
         for (int64_t k = L.ptr[size_t(r)]; k < L.ptr[size_t(r) + 1]; k++) {
-          const int64_t j = mesh_sel_[size_t(L.idx[size_t(k)])];
-          e += L.val[size_t(k)] * (f.p.row(j) - tg.row(j));
+          const double v = L.val[size_t(k)], *o = c.off.data() + 3 * L.idx[size_t(k)];
+          e0 += v * o[0], e1 += v * o[1], e2 += v * o[2];
         }
-        c.E.row(r) = e;
+        E[3 * r] = e0, E[3 * r + 1] = e1, E[3 * r + 2] = e2;
       }
       f.mesh = 0.5 * w_mesh_ * c.E.squaredNorm();
     }
@@ -1647,14 +1656,27 @@ class Engine {
     lap(5);
     f.H = w_damp_ * MatrixXd::Identity(nv, nv);
     f.g = VectorXd::Zero(nv);
-    RowMat J6(6, nv);
+    // the lower triangle of H; its upper triangle is filled at the end
     for (int b = 1; b < nb_; b++) {
       if (M6[size_t(b)].isZero(0.0)) continue;
       M6[size_t(b)].bottomLeftCorner<3, 3>() = M6[size_t(b)].topRightCorner<3, 3>().transpose();
-      J6.topRows(3) = Map<const RowMat>(f.jacp.data() + b * 3 * nv, 3, nv);
-      J6.bottomRows(3) = Map<const RowMat>(f.jacr.data() + b * 3 * nv, 3, nv);
-      f.H.noalias() += J6.transpose() * (M6[size_t(b)] * J6);
-      f.g.noalias() += J6.transpose() * g6[size_t(b)];
+      // J6' M6 J6 on the dofs that move the body: the other columns of J6 are zero
+      const std::vector<int> &dofs = body_dofs_[size_t(b)];
+      const int nd = int(dofs.size());
+      double *jc = c.tmp.data(), *tc = jc + 6 * nv;
+      const double *Jp = f.jacp.data() + b * 3 * nv, *Jr = f.jacr.data() + b * 3 * nv;
+      for (int a = 0; a < nd; a++) {
+        Map<Eigen::Matrix<double, 6, 1>> col(jc + 6 * a);
+        for (int r = 0; r < 3; r++) col[r] = Jp[r * nv + dofs[size_t(a)]], col[3 + r] = Jr[r * nv + dofs[size_t(a)]];
+        Map<Eigen::Matrix<double, 6, 1>>(tc + 6 * a).noalias() = M6[size_t(b)] * col;
+        f.g[dofs[size_t(a)]] += col.dot(g6[size_t(b)]);
+      }
+      for (int a = 0; a < nd; a++)
+        for (int e = 0; e <= a; e++) {
+          double v = 0.0;
+          for (int r = 0; r < 6; r++) v += jc[6 * a + r] * tc[6 * e + r];
+          f.H(dofs[size_t(a)], dofs[size_t(e)]) += v;
+        }
     }
     auto slot_row = [&](long k, const Vector3d &u, double *out) {
       const int64_t b = slot_bid_[size_t(k)];
@@ -1666,11 +1688,17 @@ class Engine {
       c.J.resize(3 * M, nv), c.JE.setZero(3 * R, nv);
       for (long j = 0; j < M; j++)
         for (int a = 0; a < 3; a++) slot_row(mesh_sel_[size_t(j)], Vector3d::Unit(a), c.J.row(3 * j + a).data());
-      for (long r = 0; r < R; r++)
-        for (int64_t k = L.ptr[size_t(r)]; k < L.ptr[size_t(r) + 1]; k++)
-          c.JE.middleRows(3 * r, 3).noalias() += L.val[size_t(k)] * c.J.middleRows(3 * L.idx[size_t(k)], 3);
-      f.H.selfadjointView<Eigen::Lower>().rankUpdate(c.JE.transpose(), w_mesh_);   // the lower triangle, as every reader takes
+      const long w3 = 3 * nv;   // three rows of a slot, side by side
+      for (long r = 0; r < R; r++) {
+        double *je = c.JE.data() + r * w3;
+        for (int64_t k = L.ptr[size_t(r)]; k < L.ptr[size_t(r) + 1]; k++) {
+          const double v = L.val[size_t(k)], *js = c.J.data() + L.idx[size_t(k)] * w3;
+          for (long i = 0; i < w3; i++) je[i] += v * js[i];
+        }
+      }
       f.g.noalias() += w_mesh_ * (c.JE.transpose() * Map<const VectorXd>(c.E.data(), 3 * R));
+      c.JE *= std::sqrt(w_mesh_);
+      roto::dense::syrk_ln(nv, 3 * R, c.JE.data(), nv, f.H.data(), nv, false, true);   // H += w JE' JE
     }
     if (!gap_.empty() && !c.gap_g.empty()) {   // Huber model of the gap rows, as the contact rows
       const Gap &G = gap_[size_t(t)];
@@ -1683,9 +1711,12 @@ class Engine {
           if (G.obj[e] >= 0 || k + 1 == G.off[e + 1]) row++;
         }
       Map<const VectorXd> hg(c.gap_g.data(), row), hc(c.gap_c.data(), row);
-      f.H.noalias() += c.J.transpose() * (hc.asDiagonal() * c.J);
-      f.g.noalias() += c.J.transpose() * hg;
+      f.g.noalias() += c.J.topRows(row).transpose() * hg;
+      for (long i = 0; i < row; i++) c.J.row(i) *= std::sqrt(hc[i]);
+      roto::dense::syrk_ln(nv, row, c.J.data(), nv, f.H.data(), nv, false, true);   // H += J' diag(hc) J
     }
+    for (long i = 0; i < nv; i++)
+      for (long j = 0; j < i; j++) f.H(j, i) = f.H(i, j);
     lap(6);
   }
 
@@ -1826,6 +1857,7 @@ class Engine {
 
   const mjModel *m_ = nullptr;
   long nv_ = 0, T_ = 0, K_ = 0;
+  std::vector<std::vector<int>> body_dofs_;   // per body the dofs that move it, ascending
   VecI slot_bid_, widx_, nidx_, fs_bodies_, fs_pos_, fs_bid_, mocap_;
   Mat3 slot_local_, slot_nlocal_, fs_local_;
   RowMat sqrtw_, targets_, ntargets_, boxes_, obj_pos_, obj_quat_;
