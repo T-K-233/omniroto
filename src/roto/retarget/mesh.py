@@ -14,10 +14,13 @@ in the positions p of the robot slots alone, with L_R the columns of the Laplaci
 an object vertex is held to it, and slots with only slots around them keep their arrangement and are free to move
 together. The term adds nothing across frames, so the step QP keeps one stage per frame.
 """
+from concurrent.futures import ThreadPoolExecutor
+
 import numpy as np
 from scipy import sparse
 from scipy.spatial import Delaunay, QhullError
 
+from .. import threads
 from .config import SqpConfig
 
 LATTICE = 0.2         # m, spacing of the floor lattice
@@ -38,21 +41,21 @@ def farthest_points(x: np.ndarray, n: int) -> np.ndarray:
     return np.sort(np.array(pick))
 
 
-def laplacian(points: np.ndarray) -> sparse.csr_matrix:
-    """(n, n) matrix I - D^-1 A of the Delaunay tetrahedralisation of ``points`` (n, 3): A its edges, D the vertex
-    degrees. A vertex without an edge has a zero row."""
+def laplacian(points: np.ndarray, m: int | None = None) -> sparse.csr_matrix:
+    """The first ``m`` columns (default: all) of the (n, n) matrix I - D^-1 A of the Delaunay tetrahedralisation of
+    ``points`` (n, 3): A its edges, D the vertex degrees. A vertex without an edge has a zero row."""
     try:
         tets = Delaunay(points).simplices
     except QhullError:
         tets = Delaunay(points, qhull_options="QJ").simplices
     n = len(points)
     e = tets[:, EDGES].reshape(-1, 2)
-    ij = (np.r_[e[:, 0], e[:, 1]], np.r_[e[:, 1], e[:, 0]])
-    A = sparse.coo_matrix((np.ones(2 * len(e)), ij), shape=(n, n)).tocsr()
-    A.data[:] = 1.0
-    deg = np.asarray(A.sum(axis=1)).ravel()
-    inv = np.divide(1.0, deg, out=np.zeros(n), where=deg > 0)
-    return (sparse.diags((deg > 0).astype(float)) - sparse.diags(inv) @ A).tocsr()
+    A = np.zeros((n, n))
+    A[e[:, 0], e[:, 1]] = A[e[:, 1], e[:, 0]] = 1.0
+    deg = A.sum(axis=1)
+    L = A * -np.divide(1.0, deg, out=np.zeros(n), where=deg > 0)[:, None]
+    L[np.arange(n), np.arange(n)] = deg > 0
+    return sparse.csr_matrix(L[:, :m])
 
 
 class InteractionMesh:
@@ -65,8 +68,8 @@ class InteractionMesh:
         samples = [o.samples(cfg.mesh_obj_samples) for o in objects]
         rots = [o.rot for o in objects]
         floors = ground[np.isinf(ground[:, 0]), 5] if cfg.mesh_ground else np.zeros(0)
-        self.L, self.n_fixed = [], []
-        for t in range(len(targets)):
+
+        def frame(t: int) -> tuple[sparse.csr_matrix, int]:
             src = targets[t, self.sel]
             fixed = [s @ R[t].T + o.pos[t] for s, R, o in zip(samples, rots, objects)]
             if len(floors):
@@ -77,8 +80,10 @@ class InteractionMesh:
                 g = g[np.linalg.norm(g - c, axis=1) <= LATTICE_REACH]
                 fixed.append(np.column_stack([g, np.full(len(g), floors.max())]))
             pts = np.vstack([src, *fixed])
-            self.L.append(laplacian(pts)[:, :M].tocsr())
-            self.n_fixed.append(len(pts) - M)
+            return laplacian(pts, M), len(pts) - M
+
+        with ThreadPoolExecutor(threads()) as pool:   # qhull runs without the interpreter lock
+            self.L, self.n_fixed = map(list, zip(*pool.map(frame, range(len(targets)))))
 
     def energy(self, t: int, delta: np.ndarray) -> tuple[float, np.ndarray]:
         """(0.5 |E|^2, E (n_t, 3)) of frame t at the slot errors ``delta`` (M, 3), robot less source: E = L_R delta."""

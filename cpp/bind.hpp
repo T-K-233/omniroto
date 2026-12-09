@@ -15,7 +15,6 @@ namespace nb = nanobind;
 void bind_pairs(nb::module_ &m);   // pairs.cpp: collision pair distances and gradients
 void bind_frame(nb::module_ &m);   // frame.cpp: frame linearisation
 void bind_ocp(nb::module_ &m);     // ocp.cpp: HPIPM fill and solve of the step QPs
-void bind_pieces(nb::module_ &m);  // pieces.cpp: signed distance to a convex hull
 void bind_bvh(nb::module_ &m);     // bvh.cpp: SOMA BVH parsing
 
 namespace roto {

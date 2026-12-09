@@ -1,8 +1,9 @@
-// roto._fast: the step QPs (qp.hpp) for Python, and the engine (engine.cpp).
+// roto._fast: the step QPs (qp.hpp) and the hull distance (hull.hpp) for Python, and the engine (engine.cpp).
 #include <algorithm>
 #include <vector>
 
 #include "bind.hpp"
+#include "hull.hpp"
 #include "qp.hpp"
 
 namespace {
@@ -62,11 +63,31 @@ nb::tuple band_qp(In<-1, -1, -1> H, In<-1, -1> g, In<-1> lam, In<-1, -1> c, In<-
                         nb::make_tuple(out.res_stat, out.res_ineq, out.res_comp));
 }
 
+// hull.Hull.signed_distance of the points x (n, 3) to the hull of the faces nrm (F, 3), off (F), tri (F, 3, 3) ->
+// (distance (n), normal (n, 3)), on `threads` threads (roto::HullTree::distance).
+nb::tuple hull_distance(In<-1, 3> x, double far, In<-1, 3> nrm, In<-1> off, In<-1, 3, 3> tri, int threads) {
+  const size_t n = x.shape(0), F = nrm.shape(0);
+  if (!F || off.shape(0) != F || tri.shape(0) != F) throw nb::value_error("hull_distance: the face arrays differ in length");
+  const roto::HullTree tree(std::vector<double>(nrm.data(), nrm.data() + 3 * F), std::vector<double>(off.data(), off.data() + F),
+                            std::vector<double>(tri.data(), tri.data() + 9 * F));
+  roto::Out dist = roto::new_array({n}), normal = roto::new_array({n, size_t(3)});
+  const double *xs = x.data();
+  double *ds = dist.data(), *ns = normal.data();
+  {
+    nb::gil_scoped_release release;
+#pragma omp parallel for schedule(static, 256) num_threads(std::max(threads, 1)) if (threads > 1 && n > 4096)
+    for (size_t i = 0; i < n; i++) ds[i] = tree.distance(xs + 3 * i, ns + 3 * i, far);
+  }
+  return nb::make_tuple(dist, normal);
+}
+
 }  // namespace
 
 void bind_engine(nb::module_ &m);   // engine.cpp
 
 NB_MODULE(_fast, m) {
+  m.def("hull_distance", &hull_distance, nb::arg("x"), nb::arg("far"), nb::arg("nrm"), nb::arg("off"), nb::arg("tri"),
+        nb::arg("threads") = 1, "hull.Hull.signed_distance -> (dist (n,), normal (n, 3)).");
   m.def("band_qp", &band_qp);
   bind_engine(m);
 }

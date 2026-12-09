@@ -315,8 +315,8 @@ class Engine {
     }
     for (nb::handle h : nb::cast<nb::list>(s["calm"])) {
       nb::tuple o = nb::cast<nb::tuple>(h);
-      calm_.push_back({roto::HullTree(vec<double>(o[0]), vec<double>(o[1]), vec<double>(o[2])), mat(o[5], 3),
-                       mat(o[6], 9)});
+      calm_.push_back({roto::HullTree(vec<double>(o[0]), vec<double>(o[1]), vec<double>(o[2])), mat(o[3], 3),
+                       mat(o[4], 9)});
     }
     const int n = std::max(1, std::min(omp_get_max_threads(), nb::cast<int>(s["threads"])));
     ctx_.resize(size_t(n));
@@ -411,7 +411,10 @@ class Engine {
         to_qp(s, delta, o);
         o.conC = s.conC, o.conD = s.conD, o.cgrad = s.cgrad, o.ccurv = s.ccurv, o.vlo = s.vlo, o.vhi = s.vhi;
       }
+      const double t0 = omp_get_wtime();
+      qp_.threads = int(ctx_.size());
       qp_.solve(qs_, T > 2 ? &lam_ : nullptr, T > 2 ? &c_ : nullptr, hinge_d_, roto::QpArgs(), out_);
+      sec_qp_ += omp_get_wtime() - t0;
       if (out_.status == 0) {
         Map<const RowMat> x(out_.x.data(), T, nv);
         double m = 0.0;   // ocp.model_decrease
@@ -713,7 +716,8 @@ class Engine {
   }
 
   // Seconds since the last call, summed over the threads: kinematics, tracking costs, mesh and gap costs, ground
-  // queries, collision queries, body Jacobians, Hessians; frame QPs.
+  // queries, collision queries, body Jacobians, Hessians; frame QPs; the step QPs, and of them the reduced systems,
+  // their factors and their solves.
   nb::list seconds() {
     nb::list out;
     for (int k = 0; k < 8; k++) {
@@ -721,6 +725,8 @@ class Engine {
       for (Ctx &c : ctx_) sum += c.sec[k], c.sec[k] = 0.0;
       out.append(sum);
     }
+    out.append(sec_qp_), sec_qp_ = 0.0;
+    for (double &x : qp_.sec) out.append(x), x = 0.0;
     return out;
   }
 
@@ -1837,6 +1843,7 @@ class Engine {
   std::vector<std::pair<VecI, VecI>> missed_;   // per frame the (sample, box) and hull pairs the last trial missed
   std::vector<roto::QpStage> qs_;
   roto::BandQp qp_;
+  double sec_qp_ = 0.0;
   roto::QpOut out_;
   std::vector<std::array<Kept, 2>> cache_;                 // the collision queries kept per frame: of the SQP
   std::vector<std::vector<std::array<Kept, 2>>> wcache_;   // and of each concurrent pass of the warm start

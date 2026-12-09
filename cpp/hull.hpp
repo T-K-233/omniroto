@@ -1,5 +1,5 @@
 // The signed distance of a point to a convex hull (hull.Hull.signed_distance), shared by the Python binding
-// (pieces.cpp) and the frame evaluation (engine.cpp).
+// (fast.cpp) and the frame evaluation (engine.cpp).
 #pragma once
 
 #include <algorithm>
@@ -7,6 +7,8 @@
 #include <cstddef>
 #include <numeric>
 #include <vector>
+
+#include <Eigen/Dense>
 
 #include "fp.hpp"
 
@@ -54,63 +56,23 @@ inline double gap(const double *p, const double *q) {   // np.linalg.norm(q - p,
   return fp::norm3_row(d);
 }
 
-// The signed distance of the point p to the hull of F faces -> distance; nout (3): the unit normal of the nearest
-// surface point. A point whose largest plane value is at least far keeps that value. N (F, 3), off (F), T (F, 3, 3):
-// face normals, offsets and triangles; C (F, 3), R (F): the ball of each triangle; planes (F): scratch; planes_in and
-// xc_in (F), both or neither: p @ N' + off and p @ C' from numpy, whose matrix-vector product rounds in its own order.
-inline double hull_distance(const double *p, size_t F, const double *N, const double *off, const double *T,
-                            const double *C, const double *R, double far, double prune_tol, double *planes,
-                            double *nout, const double *planes_in = nullptr, const double *xc_in = nullptr) {
-  size_t k = 0;
-  for (size_t f = 0; f < F; f++) {   // p @ N' + off, then the first largest
-    planes[f] = planes_in ? planes_in[f] : fp::matmul3(p, N + 3 * f, 1) + off[f];
-    if (planes[f] > planes[k] || (std::isnan(planes[f]) && !std::isnan(planes[k]))) k = f;
-  }
-  double d = planes[k];
-  for (int a = 0; a < 3; a++) nout[a] = N[3 * k + a];
-  if (!(d > 0.0 && d < far)) return d;
-  double cp[3], best[3];   // the faces within the distance to face k (plane and ball bounds)
-  closest(p, T + 9 * k, T + 9 * k + 3, T + 9 * k + 6, cp);
-  double lim = gap(p, cp) + prune_tol, xx = dot3_row(p, p), dmin = INFINITY;
-  for (size_t f = 0; f < F; f++) {
-    double xc = xc_in ? xc_in[f] : fp::matmul3(p, C + 3 * f, 1);
-    double sq = (xx - 2.0 * xc) + dot3_row(C + 3 * f, C + 3 * f);
-    double reach = lim + R[f];
-    if (!(planes[f] <= lim && sq <= reach * reach)) continue;
-    closest(p, T + 9 * f, T + 9 * f + 3, T + 9 * f + 6, cp);
-    double e = gap(p, cp);
-    if (e < dmin) {   // ties: the lowest face index
-      dmin = e;
-      for (int a = 0; a < 3; a++) best[a] = cp[a];
-    }
-  }
-  if (dmin < INFINITY) {   // no face passes where the rounding of sq exceeds prune_tol: the plane value stays
-    d = dmin;
-    if (d > 0.0)   // a point on the surface keeps the normal of its face plane
-      for (int a = 0; a < 3; a++) nout[a] = (p[a] - best[a]) / d;
-  }
-  return d;
-}
-
-// A convex hull with a tree of bounding boxes over its triangles: hull_distance at any distance in O(log F). The
-// nearest triangle gives the distance of a point outside or inside (inside, the nearest surface point is the foot on
-// the nearest face plane); the point is inside when it lies on the side of that surface point where an interior
-// point g of the hull lies, as the nearest point c of a convex set to p outside it has (p - c) . (g - c) < 0.
+// A convex hull: its face planes and a tree of bounding boxes over its triangles, for hull.Hull.signed_distance in
+// O(F) cheap plane values and O(log F) triangles per point.
 struct HullTree {
   struct Node {
     double lo[3], hi[3];
     int left, first, count;   // children left and left + 1, or the triangles order[first .. first + count)
   };
-  std::vector<double> nrm, off, tri;
+  std::vector<double> nrm, off, tri, nx, ny, nz;   // nx, ny, nz: the columns of nrm
   std::vector<Node> nodes;
   std::vector<int> order;
-  double g[3] = {0, 0, 0};
 
   HullTree() = default;
+  // nrm (F, 3), off (F), tri (F, 3, 3): the unit outward normals, offsets and triangles of the faces
   HullTree(std::vector<double> nrm_, std::vector<double> off_, std::vector<double> tri_)
       : nrm(std::move(nrm_)), off(std::move(off_)), tri(std::move(tri_)), order(off.size()) {
+    for (size_t f = 0; f < off.size(); f++) nx.push_back(nrm[3 * f]), ny.push_back(nrm[3 * f + 1]), nz.push_back(nrm[3 * f + 2]);
     std::iota(order.begin(), order.end(), 0);
-    for (size_t i = 0; i < tri.size(); i++) g[i % 3] += tri[i] / double(tri.size() / 3);
     nodes.reserve(2 * off.size() + 1);
     nodes.emplace_back();
     split(0, 0, int(off.size()));
@@ -141,8 +103,19 @@ struct HullTree {
     nodes[at] = n;
   }
 
-  // The signed distance of p; nout (3): the unit normal of the nearest surface point.
-  double distance(const double *p, double *nout) const {
+  // The signed distance of p, negative inside; nout (3): the unit normal of the nearest surface point. Inside or on
+  // the hull it is the largest plane value, with the normal of that plane (the first of equal ones); a point whose
+  // largest plane value is at least far keeps that value, a lower bound of its distance. Outside, the distance to the
+  // nearest triangle (of equally near ones the lowest index) and the direction from its nearest point.
+  double distance(const double *p, double *nout, double far = INFINITY) const {
+    const long F = long(off.size());
+    using Arr = Eigen::Map<const Eigen::ArrayXd>;
+    static thread_local Eigen::ArrayXd v;   // the plane values, then the first largest (two loops the compiler vectorises)
+    v = Arr(nx.data(), F) * p[0] + Arr(ny.data(), F) * p[1] + Arr(nz.data(), F) * p[2] + Arr(off.data(), F);
+    const double d = v.maxCoeff();
+    const size_t k = size_t(std::find(v.data(), v.data() + F, d) - v.data());
+    for (int a = 0; a < 3; a++) nout[a] = nrm[3 * k + a];
+    if (!(d > 0.0 && d < far)) return d;
     auto bound = [&](const Node &n) {   // the squared distance of p to the box of n
       double s = 0.0;
       for (int a = 0; a < 3; a++) {
@@ -151,8 +124,10 @@ struct HullTree {
       }
       return s;
     };
-    int stack[64], top = 0, face = -1;
-    double best = INFINITY, c[3] = {0, 0, 0}, cp[3];
+    double c[3], cp[3];   // from the triangle of the largest plane value
+    closest(p, tri.data() + 9 * k, tri.data() + 9 * k + 3, tri.data() + 9 * k + 6, c);
+    double best = gap(p, c);
+    int stack[64], top = 0, face = int(k);
     stack[top++] = 0;
     while (top) {
       const Node &n = nodes[stack[--top]];
@@ -167,13 +142,9 @@ struct HullTree {
       const bool swap = bound(nodes[n.left]) < bound(nodes[n.left + 1]);   // the nearer child last, popped first
       stack[top++] = n.left + (swap ? 1 : 0), stack[top++] = n.left + (swap ? 0 : 1);
     }
-    const double side = (p[0] - c[0]) * (g[0] - c[0]) + (p[1] - c[1]) * (g[1] - c[1]) + (p[2] - c[2]) * (g[2] - c[2]);
-    if (best > 0.0 && side < 0.0) {
+    if (best > 0.0)   // a point on the surface keeps the normal of its face plane
       for (int a = 0; a < 3; a++) nout[a] = (p[a] - c[a]) / best;
-      return best;
-    }
-    for (int a = 0; a < 3; a++) nout[a] = nrm[3 * face + a];
-    return fp::matmul3(p, nrm.data() + 3 * face, 1) + off[face];   // inside: the value of the nearest face plane
+    return best;
   }
 };
 

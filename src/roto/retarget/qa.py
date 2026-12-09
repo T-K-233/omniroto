@@ -20,6 +20,7 @@ STANCE_HEEL = 0.03      # m, and its heel joint within this of its clip minimum
 SOLE_PCT = 15.0         # %, share of a foot mesh's vertices, lowest in qpos0, that form its sole
 VEL_CAP_TOL = 1e-3      # a hinge step of at least (1 - VEL_CAP_TOL) * velocity limit / fps is a cap hit
 GROUND_BAND = 0.005     # m, a robot hull point at most this from the ground rests on it
+BALL_SLACK = 1e-9       # m, slack of the ball bounds that select the geoms a frame measures (their rounding)
 FLAG_GROUND_MM = 0.1    # mm, a ground_mm above this raises the ground flag: a tenth of the default ground_margin
 FLAG_PEN_MM = 1.0       # mm, a pen_max_mm above this raises the ground flag
 FLAG_COLL_MM = 1.0      # mm, a collision_mm above this raises the collision flag: a tenth of the default coll_margin
@@ -62,6 +63,11 @@ def _robot_tracks(model: mujoco.MjModel, qpos: np.ndarray, foot_bodies: np.ndarr
         if best is None:
             raise ValueError(f"foot body {body} has no visual mesh")
         soles.append(best)
+    # the ball of the hull points of each geom: a frame measures only the geoms that can hold its lowest point or a
+    # resting one (the ground distance changes by at most the distance between two points)
+    geoms, first, count = np.unique(p_geom, return_index=True, return_counts=True)
+    centre = np.array([p_local[i:i + n].mean(axis=0) for i, n in zip(first, count)])
+    radius = np.array([np.linalg.norm(p_local[i:i + n] - c, axis=1).max() for i, n, c in zip(first, count, centre)])
     counted = np.zeros((model.nbody, model.nbody), dtype=bool)
     a, b = tree_pairs(model).T
     counted[a, b] = counted[b, a] = True
@@ -73,11 +79,14 @@ def _robot_tracks(model: mujoco.MjModel, qpos: np.ndarray, foot_bodies: np.ndarr
         mujoco.mj_kinematics(model, data)
         mujoco.mj_collision(model, data)
         gx, gm = data.geom_xpos, data.geom_xmat
-        p = point_positions(gx, gm.reshape(-1, 3, 3), p_geom, p_local)[0]
+        gm3 = gm.reshape(-1, 3, 3)
+        dc = distance(ground, point_positions(gx, gm3, geoms, centre)[0])
+        sel = np.flatnonzero(np.repeat(dc - radius <= max(GROUND_BAND, (dc + radius).min()) + BALL_SLACK, count))
+        p = point_positions(gx, gm3, p_geom[sel], p_local[sel])[0]
         h = distance(ground, p)
         low[t] = h.min()
         keep = np.flatnonzero(h <= GROUND_BAND)
-        near.append((keep, p[keep], normal(ground, p[keep])))
+        near.append((sel[keep], p[keep], normal(ground, p[keep])))
         for f, (g, v) in enumerate(soles):
             foot_cen[t, f] = (v @ gm[g].reshape(3, 3).T + gx[g]).mean(axis=0)
         slot_pos[t] = point_positions(data.xpos, data.xmat.reshape(-1, 3, 3), slot_bid, slot_local)[0]

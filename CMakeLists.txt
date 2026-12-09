@@ -59,7 +59,7 @@ ExternalProject_Add(hpipm_build
   BUILD_BYPRODUCTS ${DEPS}/hpipm/lib/libhpipm.a)
 
 nanobind_add_module(_core NB_STATIC
-  cpp/module.cpp cpp/pairs.cpp cpp/frame.cpp cpp/ocp.cpp cpp/pieces.cpp cpp/bvh.cpp)
+  cpp/module.cpp cpp/pairs.cpp cpp/frame.cpp cpp/ocp.cpp cpp/bvh.cpp)
 add_dependencies(_core hpipm_build)
 target_include_directories(_core PRIVATE ${DEPS}/hpipm/include ${DEPS}/blasfeo/include ${MUJOCO_DIR}/include)
 # hpipm before blasfeo (static link order); --exclude-libs keeps their symbols out of the module's dynamic table

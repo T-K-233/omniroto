@@ -12,7 +12,6 @@ The ground (``Problem.ground``, boxes of ``roto.ground``) is the floor plane z =
 clip). Every step QP damps its step dq by 0.5 W_DAMP |dq_t|^2 per frame and holds the exact gradient of the
 smoothness, also on the root rotation (``smooth_rotation_gradient``); the merit of the line search is the cost above.
 """
-import os
 import time
 from dataclasses import asdict, dataclass, replace
 from typing import NamedTuple
@@ -20,7 +19,7 @@ from typing import NamedTuple
 import mujoco
 import numpy as np
 
-from .. import _core, _fast, collision, kin, ocp
+from .. import _core, _fast, collision, kin, ocp, threads
 from . import contacts, mesh, objects, warm
 from .config import (
     DELTA_MAX,
@@ -361,7 +360,7 @@ class Solver:
             w_mesh=0.0 if self.mesh is None else float(self.cfg.w_mesh), mesh=mesh_L,
             mesh_sel=i([] if self.mesh is None else self.mesh.sel), gap=gap,
             calm=[(*(f(a) for a in o.hull._faces), f(o.pos, -1, 3), f(o.rot, -1, 9)) for o in self.calm or ()],
-            model=self.model._address, T=T, threads=int(os.environ.get("ROTO_THREADS", 16)), w_damp=W_DAMP,
+            model=self.model._address, T=T, threads=threads(), w_damp=W_DAMP,
             slot_bid=i(self.slot_bid), slot_local=f(self.slot_local), slot_nlocal=f(self.slot_nlocal),
             widx=i(np.flatnonzero(self.wmask)), nidx=i(np.flatnonzero(self.nmask)),
             sqrtw=f(self.sqrtw if self.sqrtw_t is None else self.sqrtw_t, -1, len(self.sqrtw)),

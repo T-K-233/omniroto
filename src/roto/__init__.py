@@ -20,7 +20,11 @@ asset directory. Every reader of ``roto.datasets`` has ``load_clip(input, robot,
 ``__all__`` re-exports ``roto.retarget`` on first use (PEP 562), so ``import roto.kin`` loads the core only.
 docs/development.md lists the package layers and their import rules.
 """
+import os
 from typing import TYPE_CHECKING
+
+# The C++ loops run on OpenMP threads that sleep between loops instead of spinning (read when libgomp loads).
+os.environ.setdefault("OMP_WAIT_POLICY", "passive")
 
 if TYPE_CHECKING:
     from .retarget.clip import Clip, build_problem, solve_clip
@@ -33,6 +37,15 @@ __version__ = "0.1.0"
 
 __all__ = ["ROBOTS", "Clip", "Problem", "Robot", "Solver", "Source", "SqpConfig", "build_problem", "load_robot",
            "problem_from_source", "solve", "solve_clip"]
+
+
+def threads() -> int:
+    """The threads of the C++ loops: ROTO_THREADS, else OMP_NUM_THREADS, else the cores this process may use, at most
+    16. The result of a solve does not depend on it."""
+    for name in ("ROTO_THREADS", "OMP_NUM_THREADS"):
+        if os.environ.get(name, "").strip().isdigit():
+            return max(1, int(os.environ[name]))
+    return max(1, min(16, len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1))
 
 
 def __getattr__(name: str):

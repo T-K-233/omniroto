@@ -18,55 +18,145 @@
 #include <vector>
 
 #include <Eigen/Dense>
+#include <omp.h>
 
 namespace roto {
 
 using RowMat = Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
 
+// f(t, k) for t in [0, T) on nt threads, k < nt the thread. One thread runs the loop itself: a parallel region of one
+// thread still costs a call into the OpenMP runtime, as much as a small frame QP iteration.
+template <class Fn>
+void each_frame(int T, int nt, Fn &&f) {
+  if (nt <= 1) {
+    for (int t = 0; t < T; t++) f(t, 0);
+    return;
+  }
+#pragma omp parallel for schedule(static) num_threads(nt)
+  for (int t = 0; t < T; t++) f(t, omp_get_thread_num());
+}
+
+// a() and b(), on two threads of a team of nt (the team of every other loop, as a smaller one would end the threads
+// it leaves out).
+template <class A, class B>
+void both(int nt, A &&a, B &&b) {
+  if (nt <= 1) {
+    a(), b();
+    return;
+  }
+#pragma omp parallel sections num_threads(nt)
+  {
+#pragma omp section
+    a();
+#pragma omp section
+    b();
+  }
+}
+
 // Symmetric positive definite block-pentadiagonal matrix of T blocks of n: D[t] the block (t, t) (lower triangle),
-// E[t] the block (t + 1, t), F[t] the block (t + 2, t). factor() overwrites them with the Cholesky factor.
+// E[t] the block (t + 1, t), F[t] the block (t + 2, t), a diagonal one. factor() overwrites them with a Cholesky
+// factor that two threads can build and apply: the frames [0, m) are eliminated forward, the frames [m + 2, T)
+// backward (the two halves meet only in the frames m and m + 1), then the frames m and m + 1. A short matrix has no
+// second half. The caller sets D; factor() asks for each E[t] and F[t] when it first needs it, so that the block is
+// still in the cache when it is used.
 struct Band {
-  int T = 0, n = 0;
+  int T = 0, n = 0, m = 0, top = 0;   // top: the end of the frames the forward half and the middle cover
   std::vector<Eigen::MatrixXd> D, E, F;
+  Eigen::MatrixXd S0, S1, SE;         // what the backward half takes from D[m], D[m + 1] and E[m]
 
   void resize(int T_, int n_) {
-    T = T_, n = n_;
-    D.assign(T, Eigen::MatrixXd::Zero(n, n));
-    E.assign(std::max(T - 1, 0), Eigen::MatrixXd::Zero(n, n));
-    F.assign(std::max(T - 2, 0), Eigen::MatrixXd::Zero(n, n));
+    T = T_, n = n_, m = T >= 16 ? (T - 2) / 2 : T, top = std::min(T, m + 2);
+    D.resize(size_t(T)), E.resize(size_t(std::max(T - 1, 0))), F.resize(size_t(std::max(T - 2, 0)));
   }
 
-  bool factor() {
-    for (int t = 0; t < T; t++) {
-      Eigen::LLT<Eigen::Ref<Eigen::MatrixXd>> llt(D[t]);
-      if (llt.info() != Eigen::Success) return false;
-      auto L = D[t].triangularView<Eigen::Lower>();
-      if (t + 1 < T) {
-        L.transpose().solveInPlace<Eigen::OnTheRight>(E[t]);
-        D[t + 1].selfadjointView<Eigen::Lower>().rankUpdate(E[t], -1.0);
-      }
-      if (t + 2 < T) {
-        L.transpose().solveInPlace<Eigen::OnTheRight>(F[t]);
-        E[t + 1].noalias() -= F[t] * E[t].transpose();
-        D[t + 2].selfadjointView<Eigen::Lower>().rankUpdate(F[t], -1.0);
-      }
+  // Frame t leaves the frames after it, up to top: E[t] and F[t] become its columns of the factor.
+  bool forward(int t) {
+    Eigen::LLT<Eigen::Ref<Eigen::MatrixXd>> llt(D[t]);
+    if (llt.info() != Eigen::Success) return false;
+    auto L = D[t].triangularView<Eigen::Lower>();
+    if (t + 1 < top) {
+      L.transpose().solveInPlace<Eigen::OnTheRight>(E[t]);
+      D[t + 1].selfadjointView<Eigen::Lower>().rankUpdate(E[t], -1.0);
+    }
+    if (t + 2 < top) {
+      L.transpose().solveInPlace<Eigen::OnTheRight>(F[t]);
+      E[t + 1].noalias() -= F[t].triangularView<Eigen::Upper>() * E[t].transpose();   // F[t]: a diagonal block
+      D[t + 2].selfadjointView<Eigen::Lower>().rankUpdate(F[t], -1.0);
     }
     return true;
   }
 
+  // Frame t >= m + 2 leaves the frames before it: E[t - 1] and F[t - 2] become its rows of the factor.
+  bool backward(int t) {
+    Eigen::LLT<Eigen::Ref<Eigen::MatrixXd>> llt(D[t]);
+    if (llt.info() != Eigen::Success) return false;
+    auto L = D[t].triangularView<Eigen::Lower>();
+    L.solveInPlace(E[t - 1]);
+    L.solveInPlace(F[t - 2]);
+    (t - 1 >= m + 2 ? D[t - 1] : S1).selfadjointView<Eigen::Lower>().rankUpdate(E[t - 1].transpose(), -1.0);
+    (t - 2 >= m + 2 ? D[t - 2] : t - 2 == m + 1 ? S1 : S0).selfadjointView<Eigen::Lower>().rankUpdate(
+        F[t - 2].transpose(), -1.0);
+    (t - 2 >= m + 1 ? E[t - 2] : SE).noalias() -= E[t - 1].transpose() * F[t - 2].triangularView<Eigen::Lower>();
+    return true;
+  }
+
+  // load_e(t), load_f(t): set E[t], F[t].
+  template <class LoadE, class LoadF>
+  bool factor(int threads, LoadE load_e, LoadF load_f) {
+    bool ok_a = true, ok_b = true;
+    S0.setZero(n, n), S1.setZero(n, n), SE.setZero(n, n);
+    const int e_end = std::min(m, T - 2), f_end = std::min(m - 1, T - 3);   // the last blocks of the forward half
+    both(m < T ? threads : 1, [&] {
+      if (0 <= e_end) load_e(0);
+      for (int t = 0; t < m && ok_a; t++) {
+        if (t + 1 <= e_end) load_e(t + 1);
+        if (t <= f_end) load_f(t);
+        ok_a = forward(t);
+      }
+    }, [&] {
+      if (T - 2 >= m + 1) load_e(T - 2);
+      for (int t = T - 1; t >= m + 2 && ok_b; t--) {
+        load_f(t - 2);
+        if (t - 2 >= m + 1) load_e(t - 2);
+        ok_b = backward(t);
+      }
+    });
+    if (!ok_a || !ok_b) return false;
+    if (m < T) {
+      D[m].triangularView<Eigen::Lower>() += S0;
+      E[m] += SE;
+      if (m + 1 < T) D[m + 1].triangularView<Eigen::Lower>() += S1;
+    }
+    for (int t = m; t < top; t++)
+      if (!forward(t)) return false;
+    return true;
+  }
+
   // x (T n) <- the solution of the factored system with right-hand side x.
-  void solve(double *x) const {
+  void solve(double *x, int threads) const {
     auto X = [&](int t) { return Eigen::Map<Eigen::VectorXd>(x + size_t(t) * n, n); };
-    for (int t = 0; t < T; t++) {
+    auto down = [&](int t) {   // the forward half and the middle, first sweep
       if (t >= 1) X(t).noalias() -= E[t - 1] * X(t - 1);
       if (t >= 2) X(t).noalias() -= F[t - 2] * X(t - 2);
-      D[t].triangularView<Eigen::Lower>().solveInPlace(X(t));
-    }
-    for (int t = T - 1; t >= 0; t--) {
-      if (t + 1 < T) X(t).noalias() -= E[t].transpose() * X(t + 1);
+    };
+    auto up = [&](int t, int end) {   // the same frames, second sweep
+      if (t + 1 < end) X(t).noalias() -= E[t].transpose() * X(t + 1);
+      if (t + 2 < end) X(t).noalias() -= F[t].transpose() * X(t + 2);
+    };
+    auto lower = [&](int t) { D[t].triangularView<Eigen::Lower>().solveInPlace(X(t)); };
+    auto upper = [&](int t) { D[t].triangularView<Eigen::Lower>().transpose().solveInPlace(X(t)); };
+    const int nt = m < T ? threads : 1;
+    both(nt, [&] { for (int t = 0; t < m; t++) down(t), lower(t); },
+         [&] { for (int t = T - 1; t >= m + 2; t--) up(t, T), lower(t); });
+    for (int t = m; t < top; t++) {
+      down(t);
+      if (t + 1 < T && t + 1 >= m + 2) X(t).noalias() -= E[t].transpose() * X(t + 1);
       if (t + 2 < T) X(t).noalias() -= F[t].transpose() * X(t + 2);
-      D[t].triangularView<Eigen::Lower>().transpose().solveInPlace(X(t));
+      lower(t);
     }
+    for (int t = top - 1; t >= m; t--) up(t, top), upper(t);
+    both(nt, [&] { for (int t = m - 1; t >= 0; t--) up(t, top), upper(t); },
+         [&] { for (int t = m + 2; t < T; t++) down(t), upper(t); });
   }
 };
 
@@ -94,6 +184,10 @@ struct QpArgs {
 
 class BandQp {
  public:
+  int threads = 1;                 // the threads of a solve
+  double sec[7] = {0, 0, 0, 0, 0, 0, 0};   // seconds building the reduced systems, factoring them, solving with
+                                           // them; setting up, in the residuals, the directions and the steps
+
   // lam (n) and c (T, n): the second-difference weights and offsets (lam null: none); hinge: the dofs of the
   // velocity rows.
   void solve(const std::vector<QpStage> &st, const Eigen::VectorXd *lam, const RowMat *c,
@@ -109,35 +203,43 @@ class BandQp {
     const size_t oUb = N, oVlo = 2 * N, oVhi = oVlo + V, oHard = oVhi + V, oSoft = oHard + nH, m1 = oSoft + nS;
     const size_t m = m1 + nS;   // then the rows s >= 0
 
-    // ---- the cost: P (block-pentadiagonal) and q
-    P_.resize(T, n);
+    double clock = omp_get_wtime();
+    auto lap = [&](int k) {
+      const double now = omp_get_wtime();
+      sec[k] += now - clock, clock = now;
+    };
+    // ---- the cost: P (block-pentadiagonal: PD, PE and the diagonal blocks lam two frames apart) and q
+    const int nt = T >= 16 ? std::max(threads, 1) : 1;   // the threads of the loops over the frames
+    const bool smooth = lam && T > 2;
+    PD_.resize(size_t(T)), PE_.resize(size_t(std::max(T - 1, 0)));
     VectorXd q(N), b(m1), w(nS);
-    for (int t = 0; t < T; t++) {
-      P_.D[t] = st[t].H;
-      q.segment(size_t(t) * n, n) = st[t].g;
-    }
-    for (int s = 1; lam && s + 1 < T; s++) {   // 0.5 lam (x_{s+1} - 2 x_s + x_{s-1} + c_s)^2
-      const VectorXd lc = lam->cwiseProduct(c->row(s).transpose());
-      P_.D[s - 1].diagonal() += *lam;
-      P_.D[s].diagonal() += 4.0 * *lam;
-      P_.D[s + 1].diagonal() += *lam;
-      P_.E[s - 1].diagonal() -= 2.0 * *lam;
-      P_.E[s].diagonal() -= 2.0 * *lam;
-      P_.F[s - 1].diagonal() += *lam;
-      q.segment(size_t(s - 1) * n, n) += lc;
-      q.segment(size_t(s) * n, n) -= 2.0 * lc;
-      q.segment(size_t(s + 1) * n, n) += lc;
-    }
-    for (int t = 0; t + 1 < T; t++) {   // -grad' a + 0.5 a' diag(curv) a, a = C x_t + D x_{t+1}
-      const QpStage &s = st[t];
-      if (!s.cgrad.size()) continue;
-      const RowMat Cw = s.ccurv.asDiagonal() * s.conC, Dw = s.ccurv.asDiagonal() * s.conD;
-      P_.D[t].noalias() += s.conC.transpose() * Cw;
-      P_.D[t + 1].noalias() += s.conD.transpose() * Dw;
-      P_.E[t].noalias() += s.conD.transpose() * Cw;
-      q.segment(size_t(t) * n, n).noalias() -= s.conC.transpose() * s.cgrad;
-      q.segment(size_t(t + 1) * n, n).noalias() -= s.conD.transpose() * s.cgrad;
-    }
+    each_frame(T, nt, [&](int t, int) {
+      Eigen::MatrixXd &Dt = PD_[t];
+      auto qt = q.segment(size_t(t) * n, n);
+      Dt = st[t].H, qt = st[t].g;
+      if (t + 1 < T) PE_[t].setZero(n, n);
+      // 0.5 lam (x_{s+1} - 2 x_s + x_{s-1} + c_s)^2 of the frames s = t - 1, t, t + 1 inside the clip
+      auto inner = [&](int s) { return smooth && s >= 1 && s + 1 < T; };
+      auto lc = [&](int s) { return lam->cwiseProduct(c->row(s).transpose()); };
+      if (inner(t - 1)) Dt.diagonal() += *lam, qt += lc(t - 1);
+      if (inner(t)) Dt.diagonal() += 4.0 * *lam, qt -= 2.0 * lc(t);
+      if (inner(t + 1)) Dt.diagonal() += *lam, qt += lc(t + 1);
+      if (inner(t)) PE_[t].diagonal() -= 2.0 * *lam;
+      if (inner(t + 1)) PE_[t].diagonal() -= 2.0 * *lam;
+      // -grad' a + 0.5 a' diag(curv) a, a = C x_t + D x_{t+1}, of the frames t - 1 and t
+      if (t >= 1 && st[t - 1].cgrad.size()) {
+        const QpStage &s = st[t - 1];
+        Dt.noalias() += s.conD.transpose() * (s.ccurv.asDiagonal() * s.conD);
+        qt.noalias() -= s.conD.transpose() * s.cgrad;
+      }
+      if (t + 1 < T && st[t].cgrad.size()) {
+        const QpStage &s = st[t];
+        const RowMat Cw = s.ccurv.asDiagonal() * s.conC;
+        Dt.noalias() += s.conC.transpose() * Cw;
+        PE_[t].noalias() += s.conD.transpose() * Cw;
+        qt.noalias() -= s.conC.transpose() * s.cgrad;
+      }
+    });
 
     // ---- rows g(x) = A x - b >= 0: lower box, upper box, lower and upper velocity, hard rows, L1 rows (+ s)
     for (int t = 0; t < T; t++) {
@@ -149,55 +251,65 @@ class BandQp {
       b.segment(oSoft + so[t], st[t].lsoft.size()) = st[t].lsoft;
       w.segment(so[t], st[t].wsoft.size()) = st[t].wsoft;
     }
+    scratch_.resize(size_t(nt));
+    // f(i, k) on the rows [i, i + k) of every row group of frame t; slack: with the rows s >= 0
+    auto groups = [&](int t, auto &&f, bool slack) {
+      f(size_t(t) * n, size_t(n)), f(oUb + size_t(t) * n, size_t(n));
+      if (nh && t + 1 < T) f(oVlo + size_t(t) * nh, size_t(nh)), f(oVhi + size_t(t) * nh, size_t(nh));
+      f(oHard + ho[t], ho[t + 1] - ho[t]), f(oSoft + so[t], so[t + 1] - so[t]);
+      if (slack) f(m1 + so[t], so[t + 1] - so[t]);
+    };
+    auto rows = [&](auto f, bool slack) {   // over the frames, on the threads of the solve
+      each_frame(T, nt, [&](int t, int) { groups(t, f, slack); });
+    };
     auto applyA = [&](const VectorXd &x, VectorXd &y) {   // y (m1) = A x
-      y.segment(0, N) = x;
-      y.segment(oUb, N) = -x;
-      for (int t = 0; nh && t + 1 < T; t++)
-        for (int j = 0; j < nh; j++) {
+      each_frame(T, nt, [&](int t, int thread) {
+        const auto xt = x.segment(size_t(t) * n, n);
+        VectorXd &u6 = scratch_[size_t(thread)].u6;
+        y.segment(size_t(t) * n, n) = xt;
+        y.segment(oUb + size_t(t) * n, n) = -xt;
+        for (int j = 0; j < nh && t + 1 < T; j++) {
           const double d = x[size_t(t + 1) * n + hinge[j]] - x[size_t(t) * n + hinge[j]];
           y[oVlo + size_t(t) * nh + j] = d;
           y[oVhi + size_t(t) * nh + j] = -d;
         }
-      for (int t = 0; t < T; t++) {
-        const auto xt = x.segment(size_t(t) * n, n);
         if (st[t].hard.rows()) y.segment(oHard + ho[t], st[t].hard.rows()).noalias() = st[t].hard * xt;
         if (const auto k = st[t].fW.rows()) {
-          u6_.noalias() = st[t].J6 * xt;
+          u6.noalias() = st[t].J6 * xt;
           for (long i = 0; i < k; i++)
-            y[oHard + ho[t] + st[t].hard.rows() + i] = st[t].fW.row(i).dot(u6_.segment<6>(6 * st[t].fb[i]));
+            y[oHard + ho[t] + st[t].hard.rows() + i] = st[t].fW.row(i).dot(u6.segment<6>(6 * st[t].fb[i]));
         }
         if (st[t].soft.rows()) y.segment(oSoft + so[t], st[t].soft.rows()).noalias() = st[t].soft * xt;
-      }
+      });
     };
     auto applyAt = [&](const VectorXd &y, VectorXd &x) {   // x (N) += A' y
-      x += y.segment(0, N) - y.segment(oUb, N);
-      for (int t = 0; nh && t + 1 < T; t++)
-        for (int j = 0; j < nh; j++) {
-          const double d = y[oVlo + size_t(t) * nh + j] - y[oVhi + size_t(t) * nh + j];
-          x[size_t(t + 1) * n + hinge[j]] += d;
-          x[size_t(t) * n + hinge[j]] -= d;
-        }
-      for (int t = 0; t < T; t++) {
+      each_frame(T, nt, [&](int t, int thread) {
         auto xt = x.segment(size_t(t) * n, n);
+        VectorXd &u6 = scratch_[size_t(thread)].u6;
+        xt += y.segment(size_t(t) * n, n) - y.segment(oUb + size_t(t) * n, n);
+        for (int j = 0; j < nh; j++) {
+          if (t >= 1) xt[hinge[j]] += y[oVlo + size_t(t - 1) * nh + j] - y[oVhi + size_t(t - 1) * nh + j];
+          if (t + 1 < T) xt[hinge[j]] -= y[oVlo + size_t(t) * nh + j] - y[oVhi + size_t(t) * nh + j];
+        }
         if (st[t].hard.rows()) xt.noalias() += st[t].hard.transpose() * y.segment(oHard + ho[t], st[t].hard.rows());
         if (const auto k = st[t].fW.rows()) {
-          u6_.setZero(st[t].J6.rows());
+          u6.setZero(st[t].J6.rows());
           for (long i = 0; i < k; i++)
-            u6_.segment<6>(6 * st[t].fb[i]) += y[oHard + ho[t] + st[t].hard.rows() + i] * st[t].fW.row(i).transpose();
-          xt.noalias() += st[t].J6.transpose() * u6_;
+            u6.segment<6>(6 * st[t].fb[i]) += y[oHard + ho[t] + st[t].hard.rows() + i] * st[t].fW.row(i).transpose();
+          xt.noalias() += st[t].J6.transpose() * u6;
         }
         if (st[t].soft.rows()) xt.noalias() += st[t].soft.transpose() * y.segment(oSoft + so[t], st[t].soft.rows());
-      }
+      });
     };
     auto applyP = [&](const VectorXd &x, VectorXd &y) {   // y (N) = P x
-      for (int t = 0; t < T; t++) {
+      each_frame(T, nt, [&](int t, int) {
         auto yt = y.segment(size_t(t) * n, n);
-        yt.noalias() = P_.D[t].selfadjointView<Eigen::Lower>() * x.segment(size_t(t) * n, n);
-        if (t + 1 < T) yt.noalias() += P_.E[t].transpose() * x.segment(size_t(t + 1) * n, n);
-        if (t >= 1) yt.noalias() += P_.E[t - 1] * x.segment(size_t(t - 1) * n, n);
-        if (t + 2 < T) yt += P_.F[t].diagonal().cwiseProduct(x.segment(size_t(t + 2) * n, n));
-        if (t >= 2) yt += P_.F[t - 2].diagonal().cwiseProduct(x.segment(size_t(t - 2) * n, n));
-      }
+        yt.noalias() = PD_[t].selfadjointView<Eigen::Lower>() * x.segment(size_t(t) * n, n);
+        if (t + 1 < T) yt.noalias() += PE_[t].transpose() * x.segment(size_t(t + 1) * n, n);
+        if (t >= 1) yt.noalias() += PE_[t - 1] * x.segment(size_t(t - 1) * n, n);
+        if (smooth && t + 2 < T) yt += lam->cwiseProduct(x.segment(size_t(t + 2) * n, n));
+        if (smooth && t >= 2) yt += lam->cwiseProduct(x.segment(size_t(t - 2) * n, n));
+      });
     };
 
     // ---- start: x = 0
@@ -211,12 +323,15 @@ class BandQp {
     out.status = 1;
     int it = 0;
     for (;; it++) {
+      lap(it ? 6 : 3);
       applyA(x, Ax);
       applyP(x, Px);
       rd = Px + q;
-      y = -z.head(m1);
+      rows([&](size_t i, size_t k) {
+        y.segment(i, k) = -z.segment(i, k);
+        rp.segment(i, k) = Ax.segment(i, k) - b.segment(i, k) - tt.segment(i, k);
+      }, false);
       applyAt(y, rd);
-      rp.head(m1) = Ax - b - tt.head(m1);
       if (nS) {
         rp.segment(oSoft, nS) += s;
         rp.tail(nS) = s - tt.tail(nS);
@@ -233,54 +348,63 @@ class BandQp {
       }
       if (it >= args.iter_max) break;
       // reduced system M = P + A' diag(d) A
-      dvec = z.cwiseQuotient(tt);
-      for (int t = 0; t < T; t++) {
-        M_.D[t] = P_.D[t];
-        M_.D[t].diagonal() += dvec.segment(size_t(t) * n, n) + dvec.segment(oUb + size_t(t) * n, n);
-        if (t + 1 < T) M_.E[t] = P_.E[t];
-        if (t + 2 < T) M_.F[t] = P_.F[t];
-      }
-      for (int t = 0; nh && t + 1 < T; t++)
+      lap(4);
+      rows([&](size_t i, size_t k) { dvec.segment(i, k) = z.segment(i, k).cwiseQuotient(tt.segment(i, k)); }, true);
+      each_frame(T, nt, [&](int t, int thread) {
+        Scratch &w = scratch_[size_t(thread)];
+        Eigen::MatrixXd &Dt = M_.D[t];
+        Dt = PD_[t];
+        Dt.diagonal() += dvec.segment(size_t(t) * n, n) + dvec.segment(oUb + size_t(t) * n, n);
         for (int j = 0; j < nh; j++) {
           const int64_t i = hinge[j];
-          const double d = dvec[oVlo + size_t(t) * nh + j] + dvec[oVhi + size_t(t) * nh + j];
-          M_.D[t](i, i) += d;
-          M_.D[t + 1](i, i) += d;
-          M_.E[t](i, i) -= d;
+          if (t >= 1) Dt(i, i) += dvec[oVlo + size_t(t - 1) * nh + j] + dvec[oVhi + size_t(t - 1) * nh + j];
+          if (t + 1 < T) Dt(i, i) += dvec[oVlo + size_t(t) * nh + j] + dvec[oVhi + size_t(t) * nh + j];
         }
-      for (int t = 0; t < T; t++) {
         if (const auto k = st[t].hard.rows()) {
-          rows_ = dvec.segment(oHard + ho[t], k).cwiseSqrt().asDiagonal() * st[t].hard;
-          M_.D[t].selfadjointView<Eigen::Lower>().rankUpdate(rows_.transpose());
+          w.rows = dvec.segment(oHard + ho[t], k).cwiseSqrt().asDiagonal() * st[t].hard;
+          Dt.selfadjointView<Eigen::Lower>().rankUpdate(w.rows.transpose());
         }
         if (const auto k = st[t].fW.rows()) {
           const long B = st[t].J6.rows() / 6;
-          S6_.assign(size_t(B), Eigen::Matrix<double, 6, 6>::Zero());
+          w.S6.assign(size_t(B), Eigen::Matrix<double, 6, 6>::Zero());
           for (long i = 0; i < k; i++) {
-            const Eigen::Matrix<double, 6, 1> w = st[t].fW.row(i).transpose();
-            S6_[size_t(st[t].fb[i])].noalias() += (dvec[oHard + ho[t] + st[t].hard.rows() + i] * w) * w.transpose();
+            const Eigen::Matrix<double, 6, 1> f = st[t].fW.row(i).transpose();
+            w.S6[size_t(st[t].fb[i])].noalias() += (dvec[oHard + ho[t] + st[t].hard.rows() + i] * f) * f.transpose();
           }
           for (long b = 0; b < B; b++) {
             const auto Jb = st[t].J6.middleRows(6 * b, 6);
-            T6_.noalias() = S6_[size_t(b)] * Jb;
-            M_.D[t].triangularView<Eigen::Lower>() += Jb.transpose() * T6_;
+            w.T6.noalias() = w.S6[size_t(b)] * Jb;
+            Dt.triangularView<Eigen::Lower>() += Jb.transpose() * w.T6;
           }
         }
         if (const auto k = st[t].soft.rows()) {
           const auto d6 = dvec.segment(oSoft + so[t], k).array();
           const auto d7 = dvec.segment(m1 + so[t], k).array();
-          rows_ = (d6 * d7 / (d6 + d7)).sqrt().matrix().asDiagonal() * st[t].soft;
-          M_.D[t].selfadjointView<Eigen::Lower>().rankUpdate(rows_.transpose());
+          w.rows = (d6 * d7 / (d6 + d7)).sqrt().matrix().asDiagonal() * st[t].soft;
+          Dt.selfadjointView<Eigen::Lower>().rankUpdate(w.rows.transpose());
         }
-      }
-      if (!M_.factor()) {
+      });
+      lap(0);
+      auto load_e = [&](int t) {
+        M_.E[t] = PE_[t];
+        for (int j = 0; j < nh; j++)
+          M_.E[t](hinge[j], hinge[j]) -= dvec[oVlo + size_t(t) * nh + j] + dvec[oVhi + size_t(t) * nh + j];
+      };
+      auto load_f = [&](int t) {
+        M_.F[t].setZero(n, n);
+        if (smooth) M_.F[t].diagonal() = *lam;
+      };
+      if (!M_.factor(nt, load_e, load_f)) {
         out.status = 2;
         break;
       }
+      lap(1);
       // direction of the complementarity residual rc: dx, ds, dt, dz
       auto direction = [&]() {
-        e = (rc + z.cwiseProduct(rp)).cwiseQuotient(tt);
-        y = -e.head(m1);
+        rows([&](size_t i, size_t k) {
+          e.segment(i, k) = (rc.segment(i, k) + z.segment(i, k).cwiseProduct(rp.segment(i, k))).cwiseQuotient(tt.segment(i, k));
+          if (i < m1) y.segment(i, k) = -e.segment(i, k);
+        }, true);
         if (nS) {
           const auto d6 = dvec.segment(oSoft, nS).array(), d7 = dvec.tail(nS).array();
           y.segment(oSoft, nS).array() += d6 * (rs.array() + e.segment(oSoft, nS).array() + e.tail(nS).array())
@@ -288,7 +412,9 @@ class BandQp {
         }
         dx = -rd;
         applyAt(y, dx);
-        M_.solve(dx.data());
+        lap(5);
+        M_.solve(dx.data(), nt);
+        lap(2);
         applyA(dx, Adx);
         if (nS) {
           const auto d6 = dvec.segment(oSoft, nS).array(), d7 = dvec.tail(nS).array();
@@ -297,40 +423,64 @@ class BandQp {
           Adx.segment(oSoft, nS) += ds;
           dt.tail(nS) = ds + rp.tail(nS);
         }
-        dt.head(m1) = Adx + rp.head(m1);
-        dz = -(rc + z.cwiseProduct(dt)).cwiseQuotient(tt);
+        rows([&](size_t i, size_t k) {
+          if (i < m1) dt.segment(i, k) = Adx.segment(i, k) + rp.segment(i, k);
+          dz.segment(i, k) = -(rc.segment(i, k) + z.segment(i, k).cwiseProduct(dt.segment(i, k))).cwiseQuotient(tt.segment(i, k));
+        }, true);
       };
       auto step_length = [&](double tau) {
+        auto frame = [&](int t, double &a) {
+          groups(t, [&](size_t i0, size_t k) {
+            for (size_t i = i0; i < i0 + k; i++) {
+              if (dt[i] < 0.0) a = std::min(a, -tau * tt[i] / dt[i]);
+              if (dz[i] < 0.0) a = std::min(a, -tau * z[i] / dz[i]);
+            }
+          }, true);
+        };
         double a = 1.0;
-        for (size_t i = 0; i < m; i++) {
-          if (dt[i] < 0.0) a = std::min(a, -tau * tt[i] / dt[i]);
-          if (dz[i] < 0.0) a = std::min(a, -tau * z[i] / dz[i]);
+        if (nt <= 1) {
+          for (int t = 0; t < T; t++) frame(t, a);
+          return a;
         }
+#pragma omp parallel for schedule(static) num_threads(nt) reduction(min : a)
+        for (int t = 0; t < T; t++) frame(t, a);
         return a;
       };
-      rc = z.cwiseProduct(tt);
+      rows([&](size_t i, size_t k) { rc.segment(i, k) = z.segment(i, k).cwiseProduct(tt.segment(i, k)); }, true);
       direction();
+      lap(5);
       const double a_aff = step_length(1.0);
       const double mu_aff = (z + a_aff * dz).dot(tt + a_aff * dt) / double(m);
-      const double sigma = std::pow(mu_aff / mu, 3.0);
-      rc = z.cwiseProduct(tt) + dz.cwiseProduct(dt) - VectorXd::Constant(m, sigma * mu);
+      const double centre = std::pow(mu_aff / mu, 3.0) * mu;
+      rows([&](size_t i, size_t k) {
+        rc.segment(i, k) = (z.segment(i, k).array() * tt.segment(i, k).array()
+                            + dz.segment(i, k).array() * dt.segment(i, k).array() - centre).matrix();
+      }, true);
       direction();
+      lap(5);
       const double a = step_length(0.995);
       x += a * dx;
       s += a * ds;
-      tt += a * dt;
-      z += a * dz;
+      rows([&](size_t i, size_t k) {
+        tt.segment(i, k) += a * dt.segment(i, k);
+        z.segment(i, k) += a * dz.segment(i, k);
+      }, true);
     }
+    lap(4);
     out.iters = it;
     out.x = x, out.zl = z.head(N), out.zu = z.segment(oUb, N), out.zhard = z.segment(oHard, nH);
     if (out.status == 0 && !x.allFinite()) out.status = -1;
   }
 
  private:
-  Band P_, M_;
-  RowMat rows_, T6_;
-  Eigen::VectorXd u6_;
-  std::vector<Eigen::Matrix<double, 6, 6>> S6_;
+  struct Scratch {
+    RowMat rows, T6;
+    Eigen::VectorXd u6;
+    std::vector<Eigen::Matrix<double, 6, 6>> S6;
+  };
+  Band M_;
+  std::vector<Eigen::MatrixXd> PD_, PE_;
+  std::vector<Scratch> scratch_;
 };
 
 }  // namespace roto

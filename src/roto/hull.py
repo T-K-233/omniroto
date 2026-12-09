@@ -1,13 +1,11 @@
 """The convex hull of a vertex set and its exact signed distance (``Hull``), and the closest points of triangles
 (``closest_on_triangles``); the collider and hand-hull tools build on them (tools/build_colliders.py,
-tools/build_hand_hull.py). ``Hull.signed_distance`` runs in C++ (cpp/pieces.cpp).
+tools/build_hand_hull.py). ``Hull.signed_distance`` runs in C++ (cpp/hull.hpp).
 """
 import numpy as np
 from scipy.spatial import ConvexHull
 
-from . import _core
-
-PRUNE_TOL = 1e-9             # m, slack of the distance bounds that select the faces a point is measured against
+from . import _fast, threads
 
 
 class Hull:
@@ -19,26 +17,17 @@ class Hull:
         self.nrm, self.off = h.equations[:, :3], h.equations[:, 3]
         self.tri = h.points[h.simplices]
         self.vertices = h.points[h.vertices]
-        self.tri_centre = self.tri.mean(axis=1)   # each triangle lies in the ball of this centre and radius
-        self.tri_radius = np.linalg.norm(self.tri - self.tri_centre[:, None], axis=2).max(axis=1)
-        self._faces = tuple(np.ascontiguousarray(a) for a in (self.nrm, self.off, self.tri, self.tri_centre,
-                                                               self.tri_radius))
+        self._faces = tuple(np.ascontiguousarray(a) for a in (self.nrm, self.off, self.tri))
 
     def signed_distance(self, x: np.ndarray, far: float = np.inf) -> tuple[np.ndarray, np.ndarray]:
         """Signed distance (n,) of the points ``x`` (n, 3) to the hull surface, negative inside, and the outward unit
         normal (n, 3) of the nearest surface point. A point whose largest face-plane value is at least ``far`` gets that
         value (a lower bound of its distance) and that plane's normal.
 
-        An outside point is measured only against faces that can be nearest. A face is at least as far as its plane
-        value and its ball gap, and the face k of the largest plane value is at least as far as the nearest face, so
-        only faces with both bounds at most lim = dist(face k) + PRUNE_TOL are measured (``closest_on_triangles``);
-        ties go to the lowest index. The ball test |x - c|^2 <= (lim + r)^2 takes x . c from one matrix product; its
-        rounding lies far below PRUNE_TOL and can only flip faces near lim, which lie farther than face k. A point on
-        the surface keeps its face plane's normal. Runs in C++ (``_core.hull_signed_distance``); for one point the
-        products x @ nrm.T and x @ tri_centre.T come from numpy, whose matrix-vector product rounds in its own order."""
-        x = np.ascontiguousarray(x, dtype=np.float64)
-        products = (x @ self.nrm.T + self.off, x @ self.tri_centre.T) if len(x) == 1 else (None, None)
-        return _core.hull_signed_distance(x, float(far), PRUNE_TOL, *self._faces, *products)
+        Inside the hull the distance is the largest plane value. An outside point is measured against the triangles
+        (``closest_on_triangles``) that a tree of bounding boxes over them cannot rule out; ties go to the lowest
+        index. A point on the surface keeps its face plane's normal."""
+        return _fast.hull_distance(np.ascontiguousarray(x, dtype=np.float64), float(far), *self._faces, threads())
 
 
 def closest_on_triangles(p: np.ndarray, a: np.ndarray, b: np.ndarray, c: np.ndarray) -> np.ndarray:
