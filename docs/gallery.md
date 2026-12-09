@@ -73,7 +73,7 @@ fist; roto solves and measures it with one hull per hand.
 
 ![OmniRoto, roto and OmniRetarget on the same clips with an object, on the G1](_static/omniroto_gallery.webp)
 
-Four cells on the Unitree G1, three columns each: OmniRoto (`scripts/omni_run.py --variant combined`: the object
+Four cells on the Unitree G1, three columns each: OmniRoto (`roto-omni run --variant combined`: the object
 contact rule, the interaction mesh and the ground gap rows), roto 0.1.0 (`--variant base`: the object is not in the
 problem) and OmniRetarget. As above, each cell shows a clip on which the other tools have the defect: the cells are
 examples, not a benchmark.
@@ -93,7 +93,7 @@ with the defect. The tag of a tool is its largest value over these frames; red m
   4 cm of it; a hand is marked from 1 cm on.
 
 Every tool is posed and measured on roto's G1 model with its sphere hands, in one scene: the human and the object
-scaled to the robot by roto's reader (`roto.datasets.body19`) and timed by roto's time rule. OmniRetarget is
+scaled to the robot by roto's reader (`roto.omni.body19`) and timed by roto's time rule. OmniRetarget is
 [holosoma](https://github.com/amazon-far/holosoma) at commit `8c8ed46`, its object-interaction task with its
 defaults, except: scale 1 (the scene is scaled already), no toe-height shift of the human, a joint mapping for the 19
 bodies copied from its SMPL-H mapping, the convex hull of the object as its mesh, and one object per clip. It solves
@@ -102,8 +102,9 @@ arms, so its hand measures on roto's sphere hands are not exact.
 
 Over 21 windows (12 of RoboMoCap, 9 of HiPHI; medians) OmniRoto holds the hands within 1 cm of the object in 99% of
 the source contact frames (roto 46% and 57%, OmniRetarget 13% and 45%) with no penetration of the object. It pays in
-smoothness and time: its joint jerk (99th percentile) is 1.6 times roto's and 0.55 to 0.6 times OmniRetarget's, a
-solve takes 5 to 6 times roto's, and a planted foot can slide where the hands are held on an object.
+smoothness: its joint jerk (99th percentile) is 1.6 times roto's and 0.55 to 0.6 times OmniRetarget's, and a planted
+foot can slide where the hands are held on an object. On one thread a window takes 9 to 11 s, against 12.5 to 14.6 s
+for roto 0.1.0 and 107 to 113 s for OmniRetarget; roto's own problem takes 3 s on the engine of 0.2.0.
 
 The clips come from [RoboMoCap](https://arxiv.org/abs/2611.10994) (CC BY 4.0) and from HiPHI of Noitom Robotics
 ([paper](https://arxiv.org/abs/2608.16222)), used under the

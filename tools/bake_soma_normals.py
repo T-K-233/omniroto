@@ -21,7 +21,6 @@ CENTER_TO_SOMA = [1, 2, 0]
 
 
 def robot_tpose_normals(model: mujoco.MjModel, slots: dict) -> np.ndarray:
-    """(K, 3) slot normals at the bind pose in the frame of slots["center_body"], SOMA axes."""
     data, _, world = bind_fk(model, slots)
     n = world @ data.xmat[model.body(str(slots["center_body"])).id].reshape(3, 3)
     return (n / np.linalg.norm(n, axis=1, keepdims=True))[:, CENTER_TO_SOMA]

@@ -26,11 +26,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from build_hand_hull import HULLS, fmt  # noqa: E402
 from build_retarget_slots import read_mjcf  # noqa: E402
 
-ICO_LEVEL = 3   # subdivisions of the icosahedron: 642 vertices, the faces within 0.01 mm of a 40 mm sphere
+ICO_LEVEL = 3
 
 
 def icosphere(level: int) -> np.ndarray:
-    """Unit vectors (n, 3) of the vertices of an icosahedron subdivided ``level`` times."""
     t = (1.0 + 5.0 ** 0.5) / 2.0
     v = [(-1, t, 0), (1, t, 0), (-1, -t, 0), (1, -t, 0), (0, -1, t), (0, 1, t), (0, -1, -t), (0, 1, -t), (t, 0, -1),
          (t, 0, 1), (-t, 0, -1), (-t, 0, 1)]
@@ -69,11 +68,11 @@ def main() -> None:
     head, root = read_mjcf(xml)
     meshes = {el.get("name"): el for el in root.find("asset").iter("mesh")}
     for k, (name, hname) in enumerate(zip(args.hand_bodies, HULLS)):
-        model.body(name)   # raises KeyError for a body the model does not have
+        model.body(name)
         if mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_MESH, hname) < 0:
             raise SystemExit(f"{xml}: no hand hull {hname}; run build_hand_hull.py first")
-        c = np.array(args.centre) * ([1.0, -1.0, 1.0] if k == 1 else 1.0)   # the right hand: mirrored in y
-        meshes[hname].set("vertex", fmt(c + args.radius * icosphere(ICO_LEVEL)))   # the hand body frame
+        c = np.array(args.centre) * ([1.0, -1.0, 1.0] if k == 1 else 1.0)
+        meshes[hname].set("vertex", fmt(c + args.radius * icosphere(ICO_LEVEL)))
         print(f"{name}: sphere centre {np.round(1000 * c, 2)} mm, radius {1000 * args.radius:.2f} mm")
     xml.write_text(head + ET.tostring(root, encoding="unicode") + "\n")
     subprocess.run([sys.executable, str(Path(__file__).with_name("build_hand_hull.py")), str(d), *args.hand_bodies],

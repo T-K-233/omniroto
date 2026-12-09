@@ -37,31 +37,28 @@ from roto.retarget import SqpConfig, load_robot, solve
 
 FPS = 120
 FRAMES = 160
-KNEE_DROP = 0.02       # m, the pelvis below its bind height while walking: knees slightly bent
-STEP = 0.25            # m, the length of each step
-LIFT = 0.06            # m, the foot lift of a step
-CROUCH = 0.22          # m, the pelvis drop of the crouch
-LEAN = 0.35            # rad, the torso lean at the bottom of the crouch
-ABDUCTION = 12.0       # deg, the hanging arm away from straight down
-ELBOW = 0.3            # rad, the elbow bend while walking (0.5 rad more at the bottom of the crouch)
-SWING = 0.3            # rad, the arm swing amplitude
-REACH = 0.6            # rad, the forward arm swing at the bottom of the crouch
+KNEE_DROP = 0.02
+STEP = 0.25
+LIFT = 0.06
+CROUCH = 0.22
+LEAN = 0.35
+ABDUCTION = 12.0
+ELBOW = 0.3
+SWING = 0.3
+REACH = 0.6
 
 
 def smoothstep(t: np.ndarray, a: float, b: float) -> np.ndarray:
-    """0 before a, 1 after b, the quintic 10 u^3 - 15 u^4 + 6 u^5 between."""
     u = np.clip((t - a) / (b - a), 0.0, 1.0)
     return u ** 3 * (10.0 - 15.0 * u + 6.0 * u ** 2)
 
 
 def bump(t: np.ndarray, a: float, b: float) -> np.ndarray:
-    """sin^2 over [a, b], 0 outside."""
     u = np.clip((t - a) / (b - a), 0.0, 1.0)
     return np.sin(np.pi * u) ** 2
 
 
 def rot_x(angle: np.ndarray) -> np.ndarray:
-    """(..., 3, 3) rotations about x: (y, z) turns by ``angle``."""
     c, s = np.cos(angle), np.sin(angle)
     R = np.zeros(np.shape(angle) + (3, 3))
     R[..., 0, 0] = 1.0
@@ -75,19 +72,16 @@ def rot_z(angle: float) -> np.ndarray:
 
 
 def plane_angle(v: np.ndarray) -> np.ndarray:
-    """Angle of the (y, z) part of v (..., 3), the angle that rot_x adds to."""
     return np.arctan2(v[..., 2], v[..., 1])
 
 
 def leg_ik(hip: np.ndarray, ankle: np.ndarray, thigh: np.ndarray, shin: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """World rotation angles about x (T,) of the thigh and the shin that carry the bind vectors thigh, shin (3,) from
-    the hip (T, 3) to the ankle (T, 3), knee forward (+z). The x part of ankle - hip must be thigh.x + shin.x."""
     p = ankle - hip
     r1, r2, rp = np.hypot(*thigh[1:]), np.hypot(*shin[1:]), np.hypot(p[:, 1], p[:, 2])
     k = np.clip((rp ** 2 - r1 ** 2 - r2 ** 2) / (2.0 * r1 * r2), -1.0, 1.0)
     best = None
     for sign in (1.0, -1.0):
-        rel = plane_angle(thigh) - plane_angle(shin) + sign * np.arccos(k)        # shin angle - thigh angle
+        rel = plane_angle(thigh) - plane_angle(shin) + sign * np.arccos(k)
         reach = thigh + rot_x(rel) @ shin
         a1 = plane_angle(p) - plane_angle(reach)
         knee_z = (rot_x(a1) @ thigh)[:, 2]
@@ -97,8 +91,6 @@ def leg_ik(hip: np.ndarray, ankle: np.ndarray, thigh: np.ndarray, shin: np.ndarr
 
 
 def bind_pose(soma: dict) -> tuple[np.ndarray, np.ndarray]:
-    """World rotations (J, 3, 3) and positions (J, 3) of the public joints at the bind pose, SOMA frame. The Root
-    rotation is the identity: soma.py does not read the Root channels."""
     B = Rotation.from_quat(soma["bind_quaternions"].astype(np.float64)).as_matrix()
     B[0] = np.eye(3)
     t = soma["public_local_translations"].astype(np.float64)
@@ -110,16 +102,14 @@ def bind_pose(soma: dict) -> tuple[np.ndarray, np.ndarray]:
 
 
 def descendants(parents: np.ndarray, root: int) -> list[int]:
-    """``root`` and every joint below it."""
     out = [root]
-    for j, parent in enumerate(parents):   # a parent precedes its children
+    for j, parent in enumerate(parents):
         if parent in out and j != parent:
             out.append(j)
     return out
 
 
 def joint_motion(soma: dict) -> tuple[np.ndarray, np.ndarray]:
-    """World rotations (T, J, 3, 3) of the public joints and the Hips position (T, 3), metres, SOMA frame."""
     names = soma["public_joint_names"].tolist()
     parents = soma["public_parent_ids"]
     ix = {n: i for i, n in enumerate(names)}
@@ -127,14 +117,12 @@ def joint_motion(soma: dict) -> tuple[np.ndarray, np.ndarray]:
     t = np.arange(FRAMES) / FPS
     crouch = smoothstep(t, 0.85, 1.33)
     walk = smoothstep(t, 0.15, 0.85)
-    swing = bump(t, 0.2, 0.5) - bump(t, 0.5, 0.8)      # > 0 while the left leg swings forward
+    swing = bump(t, 0.2, 0.5) - bump(t, 0.5, 0.8)
     lean = LEAN * crouch
-    D = np.tile(np.eye(3), (FRAMES, len(names), 1, 1))  # world rotation of each joint away from its bind rotation
+    D = np.tile(np.eye(3), (FRAMES, len(names), 1, 1))
 
-    # the torso, head and arms lean forward with the crouch; the pelvis tilts half as far
     D[:, descendants(parents, ix["Spine1"])] = rot_x(lean)[:, None]
     D[:, ix["Hips"]] = rot_x(0.5 * lean)
-    # each arm hangs ABDUCTION out from straight down, swings against its leg and bends at the elbow
     for side, out, fwd in (("Left", 1.0, -swing), ("Right", -1.0, swing)):
         arm = P[ix[f"{side}ForeArm"]] - P[ix[f"{side}Arm"]]
         down = rot_z(np.deg2rad(-90.0 + out * ABDUCTION) - np.arctan2(arm[1], arm[0]))
@@ -154,12 +142,11 @@ def joint_motion(soma: dict) -> tuple[np.ndarray, np.ndarray]:
         ankle[:, 1] += LIFT * bump(t, a, b)
         a1, a2 = leg_ik(hip, ankle, P[k] - P[h], P[f] - P[k])
         D[:, h], D[:, k] = rot_x(a1), rot_x(a2)
-        D[:, descendants(parents, f)] = np.eye(3)     # the foot stays flat
+        D[:, descendants(parents, f)] = np.eye(3)
     return D @ B, hips
 
 
 def bvh_text(soma: dict) -> str:
-    """The BVH file of the clip: the public skeleton, FRAMES motion rows at FPS."""
     names = soma["public_joint_names"].tolist()
     parents = soma["public_parent_ids"]
     offsets = soma["public_local_translations"].astype(np.float64) * 100.0
@@ -184,7 +171,7 @@ def bvh_text(soma: dict) -> str:
     write(0, 0)
     R, hips = joint_motion(soma)
     B, _ = bind_pose(soma)
-    local = R.copy()                                   # Root: the identity, so Hips keeps its world rotation
+    local = R.copy()
     for j, parent in enumerate(parents):
         if 0 <= parent != j:
             local[:, j] = np.swapaxes(R[:, parent], -1, -2) @ R[:, j]

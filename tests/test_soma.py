@@ -1,5 +1,3 @@
-"""soma.py on the synthetic fixture clip of tools/build_fixture_clip.py (tests/data/soma_ref.npz), its floor estimate
-on synthetic feet and the rig file of prepare."""
 from dataclasses import replace
 
 import numpy as np
@@ -12,7 +10,6 @@ FEET = ("left_foot", "right_foot")
 
 
 def _two_feet(z0, T=120, lift=0.08, fps=30.0):
-    """Targets (T, 4, 3) of two feet (two slots each) walking: alternating lifts above a floor at z0."""
     names = np.array([FEET[0]] * 2 + [FEET[1]] * 2)
     phase = np.sin(2 * np.pi * np.arange(T) / fps)
     left_lift, right_lift = np.clip(phase, 0, None) * lift, np.clip(-phase, 0, None) * lift
@@ -35,7 +32,7 @@ def test_floor_estimate_recovers_offset():
 
 def test_floor_estimate_lifted_foot_falls_back():
     tg, names = _two_feet(z0=-0.02)
-    tg[:, 2:4, 2] += 0.25  # right foot never rests
+    tg[:, 2:4, 2] += 0.25
     est = soma.estimate_floor(tg, names, FEET)
     assert abs(est["z0"] + 0.02) < 1e-3
     assert abs(est["z_right"] - est["z0"]) < 1e-9
@@ -60,7 +57,6 @@ def test_floor_estimate_both_feet_lifted_uses_the_prior():
 
 
 def test_prepare_writes_the_rig_to_the_path_given(tmp_path, monkeypatch):
-    """prepare writes the rig to the path it is given, a name without .npz too; a failed write leaves no file."""
     bones, out = tmp_path / "bones", tmp_path / "out"
     (bones / soma.SHAPE_FILE).parent.mkdir(parents=True)
     np.savez(bones / soma.SHAPE_FILE, **{k: np.zeros(n) for k, n in soma.MHR_SIZES.items()})
@@ -88,14 +84,11 @@ def ref(tmp_path_factory):
 
 
 def test_the_tool_writes_the_fixture_clip(ref):
-    """tools/build_fixture_clip.py writes the BVH of soma_ref.npz character for character."""
     z, _ = ref
     assert conftest.load_tool("build_fixture_clip").bvh_text(soma.load_rig(conftest.RIG)) == str(z["bvh"])
 
 
 def test_the_bind_pose_skins_to_the_rest_mesh():
-    """Linear blend skinning at the bind pose (bind_quaternions and rest local translations) returns the rest
-    vertices."""
     s = soma.bound_rig(conftest.robot(), conftest.RIG)
     B, P = conftest.load_tool("build_fixture_clip").bind_pose(s)
     G = np.tile(np.eye(4), (1, len(B), 1, 1))
@@ -122,15 +115,12 @@ def test_targets_match_the_reference(ref):
 
 
 def test_feet_tracks(ref):
-    """Both feet stand flat at the start and the end, and each lifts once for its step, the left foot first (a planted
-    toe dips at most 20 um between BVH frames, where the joint rotations are interpolated); the heel stays above the
-    toe, and the left foot on +y (x forward, z up)."""
     _, src = ref
     T = len(src.targets)
     assert src.toe.shape == src.heel.shape == (T, 2, 3)
     lift = src.toe[:, :, 2] - src.toe[0, :, 2]
     assert np.abs(lift[-1]).max() < 1e-6 and np.all(lift.max(axis=0) > 0.04) and np.all(lift > -2e-5)
     assert lift[:, 0].argmax() < lift[:, 1].argmax()
-    assert np.all(src.toe[-1, :, 0] - src.toe[0, :, 0] > 0.2)          # one step forward
+    assert np.all(src.toe[-1, :, 0] - src.toe[0, :, 0] > 0.2)
     assert np.all(src.heel[:, :, 2] > src.toe[:, :, 2])
     assert np.all(src.toe[:, 0, 1] > src.toe[:, 1, 1])

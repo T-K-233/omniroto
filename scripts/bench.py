@@ -41,7 +41,6 @@ def cores_of(spec: str) -> list[int]:
 
 
 def available_gb() -> int:
-    """Available memory in GB (free -g)."""
     out = subprocess.run(["free", "-g"], capture_output=True, text=True, check=True).stdout
     return int(out.split("\n")[1].split()[6])
 
@@ -91,7 +90,7 @@ def run(a) -> None:
     log = open(a.out, "a")
 
     def clip_runs(clip, core):
-        order = [sides[(k + k // 2) % 2] for k in range(2 * a.repeats)]   # A B B A A B B A ...
+        order = [sides[(k + k // 2) % 2] for k in range(2 * a.repeats)]
         for k, side in enumerate(order):
             row = one_run(clip, side, k // 2, core, tmp)
             with lock:

@@ -14,26 +14,25 @@ code is licensed under the Apache License 2.0 (`LICENSE`).
 | [NVIDIA SOMA-X](https://huggingface.co/nvidia/SOMA-X), v0.3.4, with its identity model MHR, the Momentum Human Rig of [Meta](https://github.com/facebookresearch/MHR) | Apache-2.0 (Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES); MHR: Apache-2.0 (Copyright (c) Meta Platforms, Inc. and affiliates) | the face ids of the SOMA mesh in the SOMA binding; the test rig, the SOMA rig at the MHR mean identity (all shape parameters zero), and the skeleton of the fixture clip, which comes from that rig. `roto prepare` builds the SOMA rig of BONES-SEED with py-soma-x on these assets, outside the repository | `soma_targets.npz` of every robot directory, `tests/data/soma_rig.npz`, `tests/data/soma_ref.npz` |
 | [PARC](https://github.com/mshoe/PARC), commit 846ed98 | BSD-3-Clause (Copyright (c) 2023, Xue Bin Peng) and MIT for its modifications (Copyright (c) 2025 Michael Xu) | the body offsets, joint layout and collision geometry of PARC's character (`data/assets/humanoid.xml`), and the character points of the PARC binding | `src/roto/datasets/parc.py` (`CHAR_BODIES`, `CHAR_DOFS`, `CHAR_HINGE_AXIS`, `CHAR_GEOMS`), `parc_targets.npz` (license text in `licenses/PARC.txt`) |
 | [NumPy](https://github.com/numpy/numpy) 2.5.5 | BSD-3-Clause (Copyright (c) 2005-2025, NumPy Developers) | the port of its pairwise summation (`pairwise_sum` of `numpy/_core/src/umath/loops_utils.h.src`) | `cpp/fp.hpp` (`row_sum`; license text in `licenses/numpy.txt`) |
-| [HPIPM](https://github.com/giaf/hpipm) 0.1.4 and [BLASFEO](https://github.com/giaf/blasfeo) 0.1.4.3 | BSD-2-Clause (Copyright (C) 2019 Gianluca Frison) | the patch of HPIPM: context lines of HPIPM files, new HPIPM files, and a function derived from `blasfeo_hp_dsyrk_dpotrf_ln_mn` of BLASFEO | `cpp/patches/hpipm-structured-rows.patch` (license texts in `cpp/licenses/HPIPM.txt` and `cpp/licenses/BLASFEO.txt`) |
 
 The 35 STL files of `assets/unitree_g1/meshes/` are byte-equal copies of those of mjlab's G1
 (`src/mjlab/asset_zoo/robots/unitree_g1/xmls/assets/` at commit 55182f0).
 
 ## Built into the C++ core at install
 
-The repository holds only the HPIPM patch (above) and the license text of each. The build of the C++ module
-`roto._core` links each statically, so a built module holds their code. A roto wheel carries this file and the
-license texts of `cpp/licenses/` and `licenses/` in its metadata (`license-files` of `pyproject.toml`).
+The repository holds only the license text of each. The build of the C++ module `roto._core` compiles each in, so a
+built module holds their code. A roto wheel carries this file and the license texts of `cpp/licenses/` and
+`licenses/` in its metadata (`license-files` of `pyproject.toml`). Eigen is used unmodified; its source is the
+release tarball that the build downloads (`CMakeLists.txt`).
 
 | work | license | use | license text |
 |---|---|---|---|
-| [BLASFEO](https://github.com/giaf/blasfeo) 0.1.4.3 | BSD-2-Clause (Copyright (C) 2019 Gianluca Frison) | the linear algebra of HPIPM | `cpp/licenses/BLASFEO.txt` |
-| [HPIPM](https://github.com/giaf/hpipm) 0.1.4, patched | BSD-2-Clause (Copyright (C) 2019 Gianluca Frison) | the QP solver of the SQP steps and of the warm start | `cpp/licenses/HPIPM.txt` |
+| [Eigen](https://gitlab.com/libeigen/eigen) 3.4.0, built with `EIGEN_MPL2_ONLY` | MPL-2.0 (Copyright (C) the Eigen authors) | the linear algebra of `roto._core` (header templates, unmodified) | `cpp/licenses/Eigen.txt` |
 | [nanobind](https://github.com/wjakob/nanobind) 2.15.0 | BSD-3-Clause (Copyright (c) 2022 Wenzel Jakob) | the Python bindings of `roto._core` | `cpp/licenses/nanobind.txt` |
 | [robin-map](https://github.com/Tessil/robin-map), part of nanobind | MIT (Copyright (c) 2017 Thibaut Goetghebuer-Planchon) | the hash maps of nanobind | `cpp/licenses/robin-map.txt` |
 
-The build downloads the BLASFEO and HPIPM release tarballs, checks their SHA-256 and patches HPIPM with
-`cpp/patches/hpipm-structured-rows.patch`. nanobind comes from PyPI into the build environment.
+The build downloads the Eigen release tarball and checks its SHA-256. nanobind comes from PyPI into the build
+environment.
 
 ## Installed from PyPI
 

@@ -1,7 +1,3 @@
-# The lint, and the documented install on Linux x86_64, on every push and pull request to main. The install builds
-# roto with its C++ core (roto._core). The tests run, then the docs, the sdist and the wheel build. The tests on real
-# data skip here: no ROTO_* variable is set (docs/development.md, Tests). Every action is pinned by its commit; the
-# comment names the release of that commit.
 name: CI
 
 on:

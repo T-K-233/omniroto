@@ -79,10 +79,10 @@ the floor samples keep a signed distance of at least `ground_margin` to it, and 
 
 ## Objects and the interaction mesh
 
-A problem can hold rigid objects (`Problem.objects`, `retarget/objects.py`): each a convex hull with a given pose at
-every frame. The solver does not move an object. A source that scales its motion to the robot scales its objects, their
-trajectories and their timing by the same factor (`datasets/body19.py`). Four terms act on them, all off without
-objects:
+OmniRoto mode (`roto.omni`, [omniroto.md](omniroto.md)) adds the terms of this section to the problem; roto mode has
+none of them. Its problem holds rigid objects (`ObjectProblem.objects`, `omni/objects.py`): each a convex hull with a
+given pose at every frame. The solver does not move an object. A source that scales its motion to the robot scales its
+objects, their trajectories and their timing by the same factor (`omni/body19.py`). Four terms act on them:
 
 - Non-penetration (`obj_collide`): every robot collider keeps `obj_margin` from every object, as an L1 cost at
   `w_coll` on the pairs, with the self-collision pairs. It is a cost with an exact penalty, not a constraint.
@@ -93,7 +93,7 @@ objects:
 - Object contact, normal (`w_obj_gap`): such a slot keeps a target distance to the object, Huber as the contact rows.
   The target is its source distance; with `obj_snap` a hand or foot whose source comes within `obj_contact_full`
   touches the object. Each body weighs at most `w_obj_gap`.
-- Interaction mesh (`w_mesh`, `retarget/mesh.py`): at every frame a Delaunay tetrahedralisation over `mesh_slots`
+- Interaction mesh (`w_mesh`, `omni/mesh.py`): at every frame a Delaunay tetrahedralization over `mesh_slots`
   source slots, `mesh_obj_samples` points of every object and a lattice of floor points (`mesh_ground`). With L the
   matrix I - D^-1 A of its edges, the cost is 0.5 `w_mesh` |L (p - p_src)|^2 over the vertices: the object and floor
   vertices are the same on both sides, so only the slot columns of L act. This is the Laplacian deformation energy
@@ -104,7 +104,7 @@ The object contact rows are stiff, so they take smooth targets: the object poses
 Gaussian filter over time (`obj_smooth`, 1.5 frames at 30 fps), and the rows of a slot lose weight where the point of
 the object under it jumps (`obj_jerk`). The non-penetration rows keep the given poses.
 
-Ground gap rows (`w_ground_gap`, off by default) hold a body in ground contact at the mean height of its source
+Ground gap rows (`w_ground_gap`) hold a body in ground contact at the mean height of its source
 slots over the ground, one row per body and frame. With the object rows on, they keep a stance foot down when the
 hands are pulled to a low object.
 
@@ -114,8 +114,10 @@ slots, not an equality constraint.
 ## Solver
 
 Each SQP step is one optimal-control QP (`ocp.py`) with one stage per frame. The state of stage k is
-[dq_k; dq_k - dq_{k-1}] and its input is dq_{k+1} - dq_k, so the velocity limits are input bounds. HPIPM solves the QP
-from a cold start. A box trust region bounds the step, and a line search on the merit accepts it. The root of each
+[dq_k; dq_k - dq_{k-1}] and its input is dq_{k+1} - dq_k, so the velocity limits are input bounds. A primal-dual
+interior-point method (Mehrotra's predictor-corrector, `cpp/qp.hpp`) solves the QP in the steps dq_k themselves from a
+cold start: their Hessian is block-pentadiagonal in the frames, and its Cholesky factor runs from both ends of the
+clip to the middle, on two threads. A box trust region bounds the step, and a line search on the merit accepts it. The root of each
 frame of a trial pose moves by a short translation that clears the ground ([Ground](#ground)). So every iterate holds
 every hard constraint, and any stop returns a feasible trajectory. A full step that fails on the curvature of its
 collision rows gets one second-order correction.
@@ -124,7 +126,7 @@ Each stage of the QP also holds the step damping 0.5 λ |dq_k|^2, λ = 1e-3 (`W_
 one-frame QP of the warm start. The damping keeps every stage Hessian positive definite, also on a dof that no cost
 term pins down. It is zero at a zero step, so the SQP stops at stationary points of the cost. The merit of the line
 search is the cost. λ is far under the smallest tracking curvature of a stage (about 0.7 on the A3 and the G1), so
-it changes the step of a tracked dof by at most 0.15 %, and far over 1e-8, at which the HPIPM tolerance sets the
+it changes the step of a tracked dof by at most 0.15 %, and far over 1e-8, at which the QP tolerance sets the
 step of a dof that no cost term pins down.
 
 The QP models the second difference of every dof as linear in the steps of three frames, with Jacobians I, -2I and
@@ -177,7 +179,9 @@ bind-pose angle of the middle hinge to the nearest singular angle in the range o
 chain whose bind pose is within 1e-3 rad of a singular angle has none. The third pass holds every middle hinge to its
 locked interval; the bound is part of that pass only. It takes the frames of the pass in time order before the first
 frame at which that pass leaves a locked interval, and solves from that frame on. A pass in time order that leaves no
-locked interval stands for the third pass too.
+locked interval stands for the third pass too. The three passes run at once on their own threads: the third starts
+as soon as the pass in time order has solved the frame at which it leaves (`Engine.sequential`), or at once when that
+is the first frame.
 
 A pass keeps the branch of its first frame to the far end of the clip, where that branch can end at a joint limit.
 The warm start takes each frame from one pass: of the trajectories made this way, the one of least pick merit. The
@@ -200,7 +204,7 @@ frame that this solve leaves in the ground shifts clear ([Ground](#ground)) befo
 | `ground_margin` | 0.001 m | `coll_margin` | 0.01 m |
 | `max_iter` | 30 | `w_coll` | 1e4 |
 
-The `SqpConfig` docstring defines each setting; solver internals are module constants of `retarget/` (`config.py`,
+The [API reference](api.rst) defines each setting; solver internals are module constants of `retarget/` (`config.py`,
 `solver.py`, `warm.py`, `contacts.py`) and `ocp.py`.
 
 ## Sources

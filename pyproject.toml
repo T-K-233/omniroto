@@ -4,8 +4,6 @@ dynamic = ["version"]
 description = "Whole-trajectory motion retargeting of human motion onto MuJoCo robots"
 readme = "README.md"
 license = "Apache-2.0"
-# The license of roto (LICENSE), the third-party notices and the license texts of the code that roto._core links
-# statically, of the works roto derives from and of the robot models (THIRD_PARTY_NOTICES.md).
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md", "cpp/licenses/*.txt", "licenses/*.txt",
                  "assets/a3_ultra_t3d0/licenses/*.txt", "assets/unitree_g1/LICENSE"]
 requires-python = "==3.14.*"
@@ -19,8 +17,7 @@ classifiers = [
     "Topic :: Scientific/Engineering",
     "Typing :: Typed",
 ]
-# Exact pins: solutions are bit-for-bit reproducible with these versions on one CPU type. The C++ core (roto._core)
-# spells its arithmetic in the operation orders of this numpy (cpp/fp.hpp) and links the libmujoco of this mujoco-core.
+# exact pins: solutions are bit-for-bit reproducible with these versions (cpp/fp.hpp)
 dependencies = [
     "numpy==2.5.5",
     "scipy==1.18.1",
@@ -28,21 +25,20 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/qiayuanl/roto"
-Repository = "https://github.com/qiayuanl/roto"
+Homepage = "https://github.com/T-K-233/omniroto"
+Repository = "https://github.com/T-K-233/omniroto"
 
 [project.scripts]
 roto = "roto.cli:main"
+roto-omni = "roto.omni.cli:main"
 
 [dependency-groups]
 dev = ["pytest==9.2.0", "pytest-xdist==3.8.0", "ruff==0.17.6"]
 doc = ["sphinx==9.2.0", "sphinx-book-theme==1.4.0", "myst-parser==5.2.0", "sphinx-copybutton==0.5.2"]
-viewer = ["glfw==2.11.0"]   # the window of mujoco.viewer (examples/view_output.py)
-# roto prepare and the tools that build a SOMA rig (roto.datasets.soma.build_rig): one rig, the same bytes
+viewer = ["glfw==2.11.0"]
 prepare = ["py-soma-x==0.3.4", "torch==2.15.0", "warp-lang==1.20.0"]
 
 [build-system]
-# mujoco-core provides the MuJoCo headers and the libmujoco that roto._core links (CMakeLists.txt).
 requires = ["scikit-build-core==1.1.2", "nanobind==2.15.0", "mujoco-core==4.0.1"]
 build-backend = "scikit_build_core.build"
 
@@ -51,7 +47,6 @@ minimum-version = "build-system.requires"
 wheel.packages = ["src/roto"]
 
 [tool.uv]
-# uv sync and uv run build roto._core again when one of these files changes
 cache-keys = [{ file = "pyproject.toml" }, { file = "CMakeLists.txt" }, { file = "cpp/**/*" }]
 
 [[tool.dynamic-metadata]]
@@ -62,11 +57,11 @@ input = "src/roto/__init__.py"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["tests"]
-addopts = "-rs"   # list every skipped test with its reason
+addopts = "-rs"
 
 [tool.ruff]
 line-length = 120
-src = ["src", "tests"]   # first-party imports: roto and the test helpers (conftest)
+src = ["src", "tests"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I"]

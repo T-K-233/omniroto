@@ -31,10 +31,9 @@ from roto.kin import visual_meshes
 from roto.retarget.config import SqpConfig
 from roto.retarget.problem import bind_qpos
 
-FLOOR_HULL_TOL = SqpConfig.ground_margin   # m, samples kept at z >= ground_margin keep the visual surface at z >= 0
-SUM_ROW_WEIGHT = 1e3     # NNLS weight of the row sum(lam) = 1 against the coordinate rows (m)
-NEIGHBOR_RADIUS = 0.04   # m, a vertex is tested against the hull of the kept vertices within this distance
-# UMR body-segment schema smplx_55_to_19_upper_arm_v1: the segment of part id i (the same for every robot)
+FLOOR_HULL_TOL = SqpConfig.ground_margin
+SUM_ROW_WEIGHT = 1e3
+NEIGHBOR_RADIUS = 0.04
 PART_NAMES = ["", "rightHand", "rightUpLeg", "leftArm", "head", "leftLeg", "leftFoot", "torso", "rightFoot", "rightArm",
               "leftHand", "rightLeg", "leftForeArm", "rightForeArm", "leftUpLeg", "hips", "leftShoulder",
               "rightShoulder", "leftUpperArm", "rightUpperArm"]
@@ -73,21 +72,12 @@ DOC = {
 
 
 def distance_to_hull(v: np.ndarray, pts: np.ndarray) -> float:
-    """Distance from ``v`` to the convex hull of ``pts`` (non-negative least squares with the row sum(lam) = 1 weighted
-    by SUM_ROW_WEIGHT)."""
     A = np.vstack([pts.T, SUM_ROW_WEIGHT * np.ones(len(pts))])
     lam, _ = nnls(A, np.r_[v, SUM_ROW_WEIGHT])
     return float(np.linalg.norm(pts.T @ lam - v))
 
 
 def hull_subset(H: np.ndarray, tol: float) -> np.ndarray:
-    """Indices of a subset S of the hull vertices ``H`` with every vertex of H within ``tol`` of conv(S).
-
-    S starts with the extreme vertices along 64 fixed directions and grows over passes at tolerances 8, 4, 2 and 1
-    times ``tol``: a vertex joins S when its distance to the hull of the S members within NEIGHBOR_RADIUS of it exceeds
-    the pass tolerance. S only grows, and the hull of a subset of S lies inside conv(S), so the final pass bounds the
-    distance of every vertex to conv(S) by ``tol``.
-    """
     rng = np.random.default_rng(0)
     U = rng.normal(size=(64, 3))
     U /= np.linalg.norm(U, axis=1, keepdims=True)
@@ -109,14 +99,12 @@ def hull_subset(H: np.ndarray, tol: float) -> np.ndarray:
 
 
 def floor_fields(model: mujoco.MjModel) -> tuple[np.ndarray, np.ndarray]:
-    """(floor_body_names (N,), floor_local_pos (N, 3)) of retarget_slots.npz: the floor samples of every body with a
-    visual mesh (``hull_subset`` of its hull at FLOOR_HULL_TOL)."""
     data = mujoco.MjData(model)
     mujoco.mj_kinematics(model, data)
     verts: dict[int, list[np.ndarray]] = {}
     for g, v in visual_meshes(model):
         b = int(model.geom_bodyid[g])
-        if b == 0:   # geoms of the world body are not part of the robot
+        if b == 0:
             continue
         world = v @ data.geom_xmat[g].reshape(3, 3).T + data.geom_xpos[g]
         verts.setdefault(b, []).append((world - data.xpos[b]) @ data.xmat[b].reshape(3, 3))
@@ -132,8 +120,6 @@ def floor_fields(model: mujoco.MjModel) -> tuple[np.ndarray, np.ndarray]:
 
 
 def bind_fk(model: mujoco.MjModel, slots) -> tuple[mujoco.MjData, np.ndarray, np.ndarray]:
-    """(data at the bind pose, slot world positions (K, 3), slot world normals (K, 3)) of the retarget_slots fields
-    ``slots``: forward kinematics of local_pos and local_normals at the bind pose."""
     data = mujoco.MjData(model)
     data.qpos[:] = bind_qpos(model, slots)
     mujoco.mj_kinematics(model, data)
@@ -144,7 +130,6 @@ def bind_fk(model: mujoco.MjModel, slots) -> tuple[mujoco.MjData, np.ndarray, np
 
 
 def read_mjcf(path: Path) -> tuple[str, ET.Element]:
-    """(text before the root element, root element with its comments kept) of the MJCF ``path``."""
     text = path.read_text()
     head = text[: text.index("<mujoco")]
     return head, ET.fromstring(text[len(head):], parser=ET.XMLParser(target=ET.TreeBuilder(insert_comments=True)))
@@ -164,7 +149,7 @@ def main() -> None:
     args = ap.parse_args()
     model = mujoco.MjModel.from_xml_path(str(args.asset_dir / args.model))
     for name in (*args.foot_bodies, args.center_body):
-        model.body(name)   # raises KeyError for a body the model does not have
+        model.body(name)
     hinges = [model.joint(j).name for j in range(model.njnt) if model.jnt_type[j] == mujoco.mjtJoint.mjJNT_HINGE]
     angles = {name: float(rad) for name, rad in (a.split("=") for a in args.bind_qpos)}
     if set(angles) - set(hinges):

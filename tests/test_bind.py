@@ -1,5 +1,3 @@
-"""tools/bind_robot.py: the robot snap (a slot lands on the exterior surface of the visual meshes) and the fields of
-soma_targets.npz that it writes."""
 import importlib.util
 from pathlib import Path
 
@@ -21,9 +19,6 @@ needs_embree = pytest.mark.skipif(importlib.util.find_spec("embreex") is None, r
 
 @needs_embree
 def test_snap_exterior_skips_inner_shell():
-    """A foot-like box with an inner shell whose faces point inward: points next to the inner sole and inner side snap
-    to the outer sole and side, with the outward normals of those faces. The nearest face of any kind is the inner
-    shell."""
     outer = trimesh.creation.box(extents=(0.2, 0.1, 0.07)).subdivide().subdivide().subdivide()
     inner = trimesh.creation.box(extents=(0.18, 0.08, 0.05)).subdivide().subdivide().subdivide()
     v = np.concatenate([outer.vertices, inner.vertices]).astype(np.float32)
@@ -41,9 +36,6 @@ def test_snap_exterior_skips_inner_shell():
 
 @needs_embree
 def test_snap_exterior_skips_the_seam_of_the_g1_sole():
-    """The G1 left foot mesh at the bind pose, in the foot frame: the sole slab meets the shoe above it at z = -28.5 mm
-    in two coincident inner faces, which a view in their plane reaches along the seam. A point 1 mm above the seam
-    snaps to the underside of the sole, with a downward normal."""
     path = Path(load_robot("unitree_g1").model_path)
     model = mujoco.MjModel.from_xml_path(str(path))
     data = bind.rest_data(model, dict(np.load(path.parent / "retarget_slots.npz")))
@@ -57,10 +49,6 @@ def test_snap_exterior_skips_the_seam_of_the_g1_sole():
 
 @pytest.mark.parametrize("name", ROBOTS)
 def test_soma_fields_are_those_of_the_shipped_soma_targets(name):
-    """soma_fields of two faces that share the edge 1-2, slot 0 inside face 0 and slot 1 on that edge, with the input
-    dtypes of main: the fields of the robot's soma_targets.npz less slot_ids (main adds it), each with the dtype, rank
-    and doc__ entry of the shipped file, and its soma_to_retarget. Slot 1 takes both faces of its edge, and the robot
-    normals come in SOMA axes."""
     F = np.array([[0, 1, 2], [1, 3, 2]], dtype=np.int32)
     bary = np.array([[0.2, 0.3, 0.5], [0.0, 0.4, 0.6]], dtype=np.float32)
     n = np.array([[1.0, 0.0, 0.0], [0.0, 0.6, 0.8]])
