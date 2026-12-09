@@ -8,7 +8,8 @@ import hashlib
 import os
 import tempfile
 import xml.etree.ElementTree as ET
-from functools import lru_cache
+from collections import OrderedDict
+from functools import lru_cache, wraps
 from pathlib import Path
 
 import mujoco
@@ -17,6 +18,33 @@ import numpy as np
 from . import _core
 
 VELOCITY_LIMIT_PREFIX = "velocity_limit/"   # MJCF custom numeric <prefix><joint>: the velocity limit of a hinge (rad/s)
+PER_MODEL_KEEP = 8                           # models whose table ``per_model`` keeps, the most recent
+
+
+def per_model(fn):
+    """``fn(model)`` once per model object: the table is kept with the model (the PER_MODEL_KEEP most recent), with
+    its arrays read-only. ``load_model`` gives one object per MJCF, so the solver, the QA and a driver's children that
+    it forks share the table of a robot."""
+    memo: OrderedDict = OrderedDict()
+
+    def freeze(v):
+        if isinstance(v, np.ndarray):
+            v.setflags(write=False)
+        elif isinstance(v, tuple):
+            for a in v:
+                freeze(a)
+        return v
+
+    @wraps(fn)
+    def table(model):
+        hit = memo.get(id(model))
+        if hit is None or hit[0] is not model:   # the model object is kept, so its id is not reused
+            hit = memo[id(model)] = (model, freeze(fn(model)))
+            while len(memo) > PER_MODEL_KEEP:
+                memo.popitem(last=False)
+        memo.move_to_end(id(model))
+        return hit[1]
+    return table
 
 
 def model_files(xml_path: str | Path) -> list[Path]:

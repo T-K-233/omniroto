@@ -51,9 +51,21 @@ A clip `<category>/<name>.pkl` of `run_parc` has the stem `<category>__<name>` a
 `OUT/<category>/<name>.npz`.
 
 `run` and `run_parc` (`cli.drive`) run each clip in a child process with a timeout of the larger of 90 min and 0.9 s
-per output frame. The child gets the same timeout, so it ends even when its driver dies. It also gets
-`OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS` and `MKL_NUM_THREADS` at 1 where the environment does not set them, so
-`--workers N` keeps N cores busy. The drivers skip clips whose output exists, so a stopped run resumes. They write
+per output frame. The child gets the same timeout, so it ends even when its driver dies. The children fork from one
+server process that has imported the solver and loaded the robot, so a clip does not pay for the interpreter, the
+imports and the model (on Linux; elsewhere, or when the server cannot start, each child starts its own interpreter).
+The server, and so every child, gets `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS` and `MKL_NUM_THREADS` at 1 where the
+environment does not set them.
+
+`--workers N` is both the most children at once and the cores they share. The clips start longest first. A clip
+gets one thread, or, when it is longer than its share of the run (all frames over N), as many threads as it holds
+shares, at most 16; the threads of the running children stay within N. So a long run solves one clip per core, the
+most clips per hour, and a run of fewer clips than cores spreads the cores over them. Once every clip has started,
+each core a finished clip frees goes to the clips still running, the longest running first: a clip reads its thread
+count (`ROTO_THREADS_FILE`) at each SQP iteration. The thread count changes no bit of a solution. Where the
+environment sets `ROTO_THREADS`, every child runs that many threads and keeps them.
+
+The drivers skip clips whose output exists, so a stopped run resumes. They write
 every output through a temporary file and a rename, append each summary line to `OUT/summary.jsonl`, and print
 throughput and ETA. A running child holds an exclusive lock on its log `OUT/logs/<stem>.log`, so drivers that share
 `OUT` never solve one clip twice at once. The log of a failed clip stays.

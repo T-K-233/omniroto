@@ -459,6 +459,7 @@ class Solver:
 
         while it < cfg.max_iter:
             it += 1
+            self.engine.set_threads(threads())   # a driver may have raised them (``roto.threads``)
             step = self.step(delta)
             merit = terms_lin.merit(cfg)
             crit = stationarity(step, delta)

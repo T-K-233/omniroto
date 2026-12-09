@@ -326,9 +326,7 @@ class Engine {
                        mat(o[4], 9), roto::HullCells()});
       calm_.back().cells = roto::HullCells(calm_.back().hull);
     }
-    const int n = std::max(1, std::min(omp_get_max_threads(), nb::cast<int>(s["threads"])));
-    ctx_.resize(size_t(n));
-    for (Ctx &c : ctx_) c.d = mj_makeData(m_), c.tmp.resize(size_t(12 * nv_));   // a row and its scratch, or two blocks of six rows
+    set_threads(nb::cast<int>(s["threads"]));
     cache_.assign(size_t(T_), {});
     hinge_q_ = vec<int64_t>(s["hinge_qpos"]), hinge_d_ = vec<int64_t>(s["hinge_dof"]);
     hinge_lo_ = dvec(s["hinge_lo"]), hinge_hi_ = dvec(s["hinge_hi"]), vmax_ = dvec(s["vmax_frame"]);
@@ -343,6 +341,16 @@ class Engine {
           num("WARM_VEL"), num("HARD_W"), num("ROW_INSET"), num("CLIP_REACH"), num("SHIFT_TOL"),
           int(num("WARM_ITER")), int(num("RESTORE_ROUNDS")), vec<double>(k["LINE_SEARCH_ALPHAS"])};
   }
+  // The threads of the later calls; the result does not depend on them. A context per thread, kept once made (each
+  // with its own mjData), so a solve can take more threads between its calls.
+  void set_threads(int n) {
+    threads_ = std::max(1, n);
+    for (size_t i = ctx_.size(); i < size_t(threads_); i++) {
+      ctx_.emplace_back();
+      ctx_.back().d = mj_makeData(m_), ctx_.back().tmp.resize(size_t(12 * nv_));   // a row and its scratch, or two blocks of six rows
+    }
+  }
+
   ~Engine() {
     for (Ctx &c : ctx_) mj_deleteData(c.d);
   }
@@ -412,7 +420,7 @@ class Engine {
     {
       nb::gil_scoped_release release;
       qs_.resize(size_t(T));
-#pragma omp parallel for schedule(dynamic, 8) num_threads(int(ctx_.size()))
+#pragma omp parallel for schedule(dynamic, 8) num_threads(threads_)
       for (long t = 0; t < T; t++) {
         const Stage &s = st[size_t(t)];
         roto::QpStage &o = qs_[size_t(t)];
@@ -420,7 +428,7 @@ class Engine {
         o.conC = s.conC, o.conD = s.conD, o.cgrad = s.cgrad, o.ccurv = s.ccurv, o.vlo = s.vlo, o.vhi = s.vhi;
       }
       const double t0 = omp_get_wtime();
-      qp_.threads = int(ctx_.size());
+      qp_.threads = threads_;
       qp_.solve(qs_, T > 2 ? &lam_ : nullptr, T > 2 ? &c_ : nullptr, hinge_d_, roto::QpArgs(), out_);
       sec_qp_ += omp_get_wtime() - t0;
       if (out_.status == 0) {
@@ -471,7 +479,7 @@ class Engine {
     std::string error;
     {
       nb::gil_scoped_release release;
-#pragma omp parallel for schedule(dynamic, 4) num_threads(int(ctx_.size())) reduction(+ : n_missed)
+#pragma omp parallel for schedule(dynamic, 4) num_threads(threads_) reduction(+ : n_missed)
       for (long t = 0; t < T; t++) try {
           Ctx &c = ctx_[size_t(omp_get_thread_num())];
           double *qs = q_step.data() + t * nq, *qt = q_try.data() + t * nq;
@@ -530,7 +538,7 @@ class Engine {
     for (size_t i = 0; i < frames.shape(0); i++) extra[size_t(frames.data()[i])] = 1;
     nb::gil_scoped_release release;
     soc_ = lin_;
-#pragma omp parallel for schedule(dynamic, 4) num_threads(int(ctx_.size()))
+#pragma omp parallel for schedule(dynamic, 4) num_threads(threads_)
     for (long t = 0; t < T; t++) {
       Ctx &c = ctx_[size_t(omp_get_thread_num())];
       Stage &s = soc_[size_t(t)];
@@ -646,7 +654,7 @@ class Engine {
     std::string error;
     {
       nb::gil_scoped_release release;
-#pragma omp parallel for schedule(static, 1) num_threads(int(std::min(js.size(), ctx_.size())))
+#pragma omp parallel for schedule(static, 1) num_threads(std::min(int(js.size()), threads_))
       for (size_t k = 0; k < js.size(); k++) try {
           Job &j = js[k];
           Ctx &c = ctx_[size_t(omp_get_thread_num())];
@@ -683,7 +691,7 @@ class Engine {
     std::vector<Mat3> p(size_t(K * T));
     {
       nb::gil_scoped_release release;
-#pragma omp parallel for schedule(dynamic, 4) num_threads(int(ctx_.size()))
+#pragma omp parallel for schedule(dynamic, 4) num_threads(threads_)
       for (long t = 0; t < T; t++) {
         Ctx &c = ctx_[size_t(omp_get_thread_num())];
         for (long k = 0; k < K; k++) {
@@ -694,7 +702,7 @@ class Engine {
           p[size_t(k * T + t)] = c.f.p;
         }
       }
-#pragma omp parallel for schedule(dynamic, 4) num_threads(int(ctx_.size()))
+#pragma omp parallel for schedule(dynamic, 4) num_threads(threads_)
       for (long t = 0; t < T - 1; t++)
         for (long i = 0; i < K; i++)
           for (long j = 0; j < K; j++)
@@ -723,7 +731,7 @@ class Engine {
     std::string error;
     {
       nb::gil_scoped_release release;
-#pragma omp parallel for schedule(dynamic, 4) num_threads(int(ctx_.size()))
+#pragma omp parallel for schedule(dynamic, 4) num_threads(threads_)
       for (long t = 0; t < F; t++) try {
           restore_ground(ctx_[size_t(omp_get_thread_num())], out.data() + t * nq);
         } catch (const std::exception &e) {
@@ -1420,7 +1428,7 @@ class Engine {
     };
     std::vector<Out> o{size_t(T)};
     if (jac) lin_.assign(size_t(T), Stage());
-#pragma omp parallel for schedule(dynamic, 4) num_threads(int(ctx_.size()))
+#pragma omp parallel for schedule(dynamic, 4) num_threads(threads_)
     for (long t = 0; t < T; t++) {
       Ctx &c = ctx_[size_t(omp_get_thread_num())];
       const double *qt = q + t * nq;
@@ -1900,6 +1908,7 @@ class Engine {
     std::vector<double> alphas;
   } k_;
   std::vector<Ctx> ctx_;
+  int threads_ = 1;
   std::vector<Stage> lin_, soc_;   // the stages of the last assemble and of its second-order correction
   RowMat c_;                       // the second differences of the last assemble (T, nv)
   std::vector<std::pair<VecI, VecI>> missed_;   // per frame the (sample, box) and hull pairs the last trial missed
@@ -2049,5 +2058,6 @@ void bind_engine(nb::module_ &m) {
       .def("restore", &Engine::restore)
       .def("clip", &Engine::clip)
       .def("qp_counts", &Engine::qp_counts)
-      .def("seconds", &Engine::seconds);
+      .def("seconds", &Engine::seconds)
+      .def("set_threads", &Engine::set_threads);
 }

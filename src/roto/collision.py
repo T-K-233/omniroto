@@ -7,7 +7,7 @@ import mujoco
 import numpy as np
 
 from . import _core
-from .kin import is_collision_geom
+from .kin import is_collision_geom, per_model
 
 MIN_JOINT_DISTANCE = 3   # body pairs closer than this on the weld-collapsed tree are never scored (``tree_pairs``)
 NEAR_GRID = 5            # values per joint of the joint grid of a short pair (``tree_pairs``)
@@ -21,6 +21,7 @@ def collision_geoms(model: mujoco.MjModel, body_id: int) -> list[int]:
     return [g for g in range(model.ngeom) if model.geom_bodyid[g] == body_id and is_collision_geom(model, g)]
 
 
+@per_model
 def tree_pairs(model: mujoco.MjModel) -> np.ndarray:
     """(P, 2) ids of the body pairs scored for self-collision, ascending; selfcol_frac and selfcol_max_mm
     (retarget/qa.py) report on these pairs.

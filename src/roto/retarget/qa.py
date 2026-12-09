@@ -9,7 +9,7 @@ from scipy.spatial import ConvexHull, QhullError
 
 from ..collision import tree_pairs
 from ..ground import FLOOR, distance, normal
-from ..kin import hinges, joint_limits, point_positions, tendon_rows, velocity_limits, visual_meshes
+from ..kin import hinges, joint_limits, per_model, point_positions, tendon_rows, velocity_limits, visual_meshes
 from .config import SqpConfig
 from .contacts import COUNT_FADE, ContactRows, contact_rows, fade
 from .problem import Source
@@ -26,6 +26,7 @@ FLAG_PEN_MM = 1.0       # mm, a pen_max_mm above this raises the ground flag
 FLAG_COLL_MM = 1.0      # mm, a collision_mm above this raises the collision flag: a tenth of the default coll_margin
 
 
+@per_model
 def hull_points(model: mujoco.MjModel) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """(geom id (P,), body id (P,), point in the geom frame (P, 3)) of the convex-hull vertices of every visual
     mesh; every vertex of a mesh without volume (flat or straight)."""

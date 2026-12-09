@@ -29,6 +29,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   (1.2e-4 without the interaction mesh), and the hard constraints hold to the same 1e-6.
 - `collision.CollisionPairs.query` returns the gradients of its distances and takes no earlier query or pair
   selection; `kin` holds no Jacobians (the engine computes them).
+- `roto run` and `roto run_parc` fork their children from a server that has imported the solver and loaded the robot,
+  start the clips longest first and share `--workers` cores among them: a clip longer than its share of the run gets
+  more threads, and the cores of finished clips go to the clips still running (`ROTO_THREADS_FILE`, read at each SQP
+  iteration). Outputs are unchanged to the bit.
+- The engine runs the threads it is given (`ROTO_THREADS`) where `OMP_NUM_THREADS` is lower, and takes more between
+  calls (`Engine.set_threads`). roto sets `GOMP_SPINCOUNT=30000` in place of `OMP_WAIT_POLICY=passive`: idle threads
+  spin about 0.3 ms between loops, and a clip on 16 threads solves in 0.57 of the time.
+- `collision.tree_pairs` and `retarget.qa.hull_points` are computed once per model object (`kin.per_model`), with
+  read-only arrays.
 
 ## [0.1.0] - 2026-12-07
 

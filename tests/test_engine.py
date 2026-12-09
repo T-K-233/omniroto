@@ -1,15 +1,18 @@
 """Properties of the C++ core that the solver relies on without checking them (cpp/engine.cpp, cpp/qp.hpp,
 cpp/hull.hpp): the thread count changes no bit of a result, the step QP factored from both ends of the clip is the QP
 factored from one end, and the tree of the hull distance is the scan of every triangle."""
+import itertools
 from dataclasses import replace
 
 import numpy as np
 import pytest
 
 import conftest
+import roto
 from roto import _core, ground, ocp
 from roto.hull import Hull, closest_on_triangles
 from roto.retarget import SqpConfig, objects
+from roto.retarget import solver as solver_mod
 from roto.retarget.solver import Solver
 from test_ocp import _dense_reference, _random_problem
 
@@ -67,6 +70,30 @@ def test_the_solution_does_not_depend_on_the_thread_count(tmp_path, monkeypatch,
         out.append((q, info["iterations"], info["final"], info["warm_start"]["qp_iters_total"]))
     for q, its, final, warm_its in out[1:]:
         assert np.array_equal(q, out[0][0]) and its == out[0][1] and final == out[0][2] and warm_its == out[0][3]
+
+
+def test_a_solve_whose_threads_change_between_iterations_gives_the_same_bits(tmp_path, monkeypatch):
+    """A driver raises the threads of a running clip through its thread file (``roto.threads``): with the file
+    rewritten at every read to 1, 4, 2, 7, ... threads, the solve gives the bits of one thread."""
+    prob, cfg = conftest.fixture_problem(tmp_path, conftest.robot()), SqpConfig()
+    monkeypatch.setenv("ROTO_THREADS", "1")
+    q1, info1 = Solver(prob, cfg).solve()
+    path = tmp_path / "threads"
+    counts = itertools.cycle([1, 4, 2, 7, 3])
+    path.write_text("1\n")
+    monkeypatch.setenv("ROTO_THREADS_FILE", str(path))
+    seen = []
+    real = roto.threads
+
+    def threads():
+        n = real()
+        seen.append(n)
+        path.write_text(f"{next(counts)}\n")
+        return n
+    monkeypatch.setattr(solver_mod, "threads", threads)
+    q, info = Solver(prob, cfg).solve()
+    assert len(set(seen)) > 2, seen
+    assert np.array_equal(q, q1) and info["iterations"] == info1["iterations"] and info["final"] == info1["final"]
 
 
 @pytest.mark.parametrize("seed", SEEDS)

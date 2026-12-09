@@ -26,10 +26,10 @@ group NAME ([Pinned versions](#pinned-versions)) and removes the packages of oth
 `.venv`. `uv sync` and `uv run` build the core again after a change under `cpp/` or to `CMakeLists.txt`
 (`[tool.uv] cache-keys` in `pyproject.toml`). The C++ core runs its loops over the frames of a clip on
 `ROTO_THREADS` threads, else `OMP_NUM_THREADS`, else the cores of the process, at most 16; the solution does not
-depend on the count. A batch runs one clip per process (`roto run`), and each process gets one OpenMP and BLAS
-thread unless the environment sets another count ([cli.md](cli.md#drivers)): on a machine with a clip per core, one
-thread per clip gives the most clips per hour. roto sets `OMP_WAIT_POLICY=passive` where the environment does not set
-it, so that idle threads sleep between the loops.
+depend on the count. A batch runs one clip per process (`roto run`) and shares its `--workers` cores among them
+([cli.md](cli.md#drivers)): one thread per clip while there are more clips than cores, which gives the most clips per
+hour, and the cores of the finished clips to those still running at the end. roto sets `GOMP_SPINCOUNT=30000` where the environment does not set it:
+an idle thread spins about 0.3 ms before it sleeps, which spans the gaps between the loops of a step QP.
 
 ## SOMA rig
 

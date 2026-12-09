@@ -3,10 +3,12 @@ child and timeouts."""
 import argparse
 import itertools
 import json
+import os
 import shutil
 import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -136,6 +138,7 @@ def fake_run(tmp_path, monkeypatch, seconds: int, *extra: str) -> list[dict]:
                      f'echo "{threads}" >> {tmp_path / "threads.txt"}\nexec sleep {seconds}\n')
     child.chmod(0o755)
     monkeypatch.setattr(sys, "executable", str(child))
+    monkeypatch.setattr(cli, "FORK_SERVER", False)   # each child is the stand-in itself
     cli.main(["run", "--stems", str(tmp_path / "stems.txt"), "--bvh-root", str(tmp_path / "bvh"),
               "--out", str(tmp_path / "out"), "--workers", "1", "--soma-rig", str(conftest.RIG), *extra])
     summary = tmp_path / "out" / "summary.jsonl"
@@ -176,6 +179,100 @@ def test_a_child_ends_itself_at_its_timeout(tmp_path):
     r = subprocess.run([sys.executable, "-c", code, "one", str(bvh), str(tmp_path / "o.npz"), "--timeout", "1",
                         "--soma-rig", str(conftest.RIG)], timeout=50)
     assert r.returncode == -signal.SIGALRM
+
+
+def test_a_clip_gets_threads_only_when_it_is_longer_than_its_share_of_the_cores():
+    assert cli.allot([100] * 1000, 64) == [1] * 1000                     # a long run: one clip per core
+    assert cli.allot([300, 100, 100], 10) == [6, 2, 2]                   # fewer clips than cores: by length
+    assert cli.allot([10_000, 10], 64) == [cli.MAX_CLIP_THREADS, 1]      # at most MAX_CLIP_THREADS
+    assert cli.allot([50, 50], 3) == [1, 1] and cli.allot([0, 0], 8) == [1, 1] and cli.allot([7], 1) == [1]
+    for frames, workers in (([5, 900, 40, 3, 300], 12), ([1] * 7, 4), ([1000, 1], 100)):
+        n = cli.allot(frames, workers)
+        assert all(1 <= k <= min(cli.MAX_CLIP_THREADS, workers) for k in n)
+        assert sum(n) <= workers + len(frames)   # whole shares, and one thread for a clip under its share
+
+
+def test_freed_cores_go_to_the_longest_running_clips_in_turn(tmp_path):
+    """``spread``: one core at a time to each running clip, the longest running first, none past MAX_CLIP_THREADS;
+    each changed thread file holds the new count."""
+    def child(start, n, name):
+        cli.write_threads(str(tmp_path / name), n)
+        return (name, None, 0, None, None, start, 0.0, n, str(tmp_path / name))
+    running = {"a": child(5.0, 1, "a"), "b": child(1.0, 2, "b"), "c": child(3.0, cli.MAX_CLIP_THREADS, "c")}
+    assert cli.spread(running, 3) == 3
+    assert [running[k][7] for k in "abc"] == [2, 4, cli.MAX_CLIP_THREADS]
+    assert [(tmp_path / k).read_text() for k in "abc"] == ["2\n", "4\n", f"{cli.MAX_CLIP_THREADS}\n"]
+    assert cli.spread(running, 100) == 2 * cli.MAX_CLIP_THREADS - 6
+    assert [running[k][7] for k in "abc"] == [cli.MAX_CLIP_THREADS] * 3 and cli.spread(running, 5) == 0
+
+
+def stalled_clip(tmp_path, name: str, timeout: int):
+    """argv of ``one`` on a FIFO that no one writes (the child blocks reading it) and the clip's claimed log."""
+    fifo = tmp_path / f"{name}.bvh"
+    os.mkfifo(fifo)
+    log = cli.claim(tmp_path / f"{name}.log")
+    return ["one", str(fifo), str(tmp_path / f"{name}.npz"), "--soma-rig", str(conftest.RIG), "--timeout",
+            str(timeout)], log
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the fork server runs on Linux")
+def test_the_fork_server_ends_kills_and_keeps_the_claims_of_its_children(tmp_path):
+    """A forked child ends itself at its timeout; a killed one is gone at once; each holds the lock of its own log
+    and of no other, so a clip's claim ends with its child."""
+    children = cli.Children("a3_ultra_t3d0", {**cli.CHILD_THREADS, **os.environ})
+    try:
+        assert children.sock is not None
+        argv_a, log_a = stalled_clip(tmp_path, "a", 1)
+        argv_b, log_b = stalled_clip(tmp_path, "b", 100)
+        a = children.start(argv_a, log_a, 1)
+        b = children.start(argv_b, log_b, 2)
+        assert isinstance(a, cli.Forked) and isinstance(b, cli.Forked)
+        log_a.close(), log_b.close()
+        assert cli.claim(tmp_path / "a.log") is None and cli.claim(tmp_path / "b.log") is None
+        time.sleep(3)   # a ends at its timeout: its exit comes before the answer to the next start
+        argv_c, log_c = stalled_clip(tmp_path, "c", 1)
+        c = children.start(argv_c, log_c, 1)
+        log_c.close()
+        assert isinstance(c, cli.Forked) and children.sock is not None
+        assert children.poll(a) == -signal.SIGALRM
+        t0, rc = time.monotonic(), None
+        while rc is None and time.monotonic() - t0 < 60:
+            time.sleep(0.05)
+            rc = children.poll(c)
+        assert rc == -signal.SIGALRM
+        assert children.poll(b) is None
+        fh = cli.claim(tmp_path / "a.log")   # free once its child is gone, while b still runs
+        assert fh is not None
+        fh.close()
+        children.kill(b)
+        fh = cli.claim(tmp_path / "b.log")
+        assert fh is not None
+        fh.close()
+    finally:
+        children.close()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the fork server runs on Linux")
+def test_a_forked_child_writes_the_bits_of_roto_one(tmp_path):
+    """The fork server's child (preloaded robot and model tables, two threads) and ``roto one`` in a fresh process
+    give the same qpos bytes."""
+    bvh = conftest.write_fixture_bvh(tmp_path / "clip.bvh")
+    argv = ["one", str(bvh), str(tmp_path / "forked.npz"), "--soma-rig", str(conftest.RIG)]
+    children = cli.Children("a3_ultra_t3d0", {**cli.CHILD_THREADS, **os.environ})
+    try:
+        with open(tmp_path / "forked.log", "w") as log:
+            child = children.start(argv, log, 2)
+            rc = None
+            while rc is None:
+                time.sleep(0.05)
+                rc = children.poll(child)
+        assert rc == 0, (tmp_path / "forked.log").read_text()
+    finally:
+        children.close()
+    r = subprocess.run([sys.executable, "-m", "roto.cli", "one", str(bvh), str(tmp_path / "fresh.npz"), "--soma-rig",
+                        str(conftest.RIG)], capture_output=True, text=True, env={**os.environ, "ROTO_THREADS": "1"})
+    assert r.returncode == 0, r.stderr
+    assert np.load(tmp_path / "forked.npz")["qpos"].tobytes() == np.load(tmp_path / "fresh.npz")["qpos"].tobytes()
 
 
 def test_versions_without_git(monkeypatch, tmp_path):

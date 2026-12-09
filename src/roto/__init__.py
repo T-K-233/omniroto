@@ -23,8 +23,10 @@ docs/development.md lists the package layers and their import rules.
 import os
 from typing import TYPE_CHECKING
 
-# The C++ loops run on OpenMP threads that sleep between loops instead of spinning (read when libgomp loads).
-os.environ.setdefault("OMP_WAIT_POLICY", "passive")
+# An idle OpenMP thread spins about 0.3 ms before it sleeps (libgomp reads this when it loads): the loops of a step QP
+# follow each other within microseconds, and a thread that sleeps between them costs a wake-up each time (a clip on 16
+# threads takes 1.8x as long). libgomp spins far less when its threads outnumber the cores.
+os.environ.setdefault("GOMP_SPINCOUNT", "30000")
 
 if TYPE_CHECKING:
     from .retarget.clip import Clip, build_problem, solve_clip
@@ -40,8 +42,18 @@ __all__ = ["ROBOTS", "Clip", "Problem", "Robot", "Solver", "Source", "SqpConfig"
 
 
 def threads() -> int:
-    """The threads of the C++ loops: ROTO_THREADS, else OMP_NUM_THREADS, else the cores this process may use, at most
-    16. The result of a solve does not depend on it."""
+    """The threads of the C++ loops: the integer in the file ROTO_THREADS_FILE names, read at each call (a driver
+    gives a running clip more threads through it, ``cli.drive``), else ROTO_THREADS, else OMP_NUM_THREADS, else the
+    cores this process may use, at most 16. The result of a solve does not depend on it."""
+    path = os.environ.get("ROTO_THREADS_FILE")
+    if path:
+        try:
+            with open(path) as f:
+                n = f.read().strip()
+            if n.isdigit():
+                return max(1, int(n))
+        except OSError:
+            pass
     for name in ("ROTO_THREADS", "OMP_NUM_THREADS"):
         if os.environ.get(name, "").strip().isdigit():
             return max(1, int(os.environ[name]))
