@@ -3,8 +3,11 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
+#include <memory>
 #include <numeric>
 #include <vector>
 
@@ -146,47 +149,175 @@ struct HullTree {
     return d;
   }
 
-  // The signed distance of p, negative inside; nout (3): the unit normal of the nearest surface point. Inside or on
-  // the hull it is the largest plane value, with the normal of that plane (the first of equal ones); a point whose
-  // largest plane value is at least far keeps that value, a lower bound of its distance. Outside, the distance to the
-  // nearest triangle (of equally near ones the lowest index) and the direction from its nearest point. The largest
-  // plane value is at most the distance, so a point over the inside of the triangle of that plane is done.
-  double distance(const double *p, double *nout, double far = INFINITY) const {
-    size_t k;
-    const double d = planes(p, k);
-    for (int a = 0; a < 3; a++) nout[a] = nrm[3 * k + a];
-    if (!(d > 0.0 && d < far)) return d;
-    auto away = [&](const double *lo, const double *hi) {   // the squared distance of p to a box
-      double s = 0.0;
-      for (int a = 0; a < 3; a++) {
-        const double e = std::max(std::max(lo[a] - p[a], p[a] - hi[a]), 0.0);
-        s += e * e;
-      }
-      return s;
-    };
-    double c[3], cp[3];   // from the triangle of the largest plane value
+  // The squared distance of p to a box.
+  static double away(const double *p, const double *lo, const double *hi) {
+    double s = 0.0;
+    for (int a = 0; a < 3; a++) {
+      const double e = std::max(std::max(lo[a] - p[a], p[a] - hi[a]), 0.0);
+      s += e * e;
+    }
+    return s;
+  }
+
+  // The distance of a point p outside the hull, whose largest plane value is that of the face k -> nout. The
+  // nearest triangle is the one of least computed distance, of equal ones the lowest index, in any order of
+  // visit: a box is skipped only when it is farther than the best distance by more than the rounding of both. The
+  // largest plane value is at most the distance, so a point over the inside of the triangle k is done. list
+  // (count): the triangles to visit, ascending; null: all, through the tree.
+  double outside(const double *p, size_t k, double *nout, const int *list = nullptr, int count = 0) const {
+    double c[3], cp[3];
     const bool over = closest(p, tri.data() + 9 * k, tri.data() + 9 * k + 3, tri.data() + 9 * k + 6, c);
-    double best = gap(p, c);
-    int stack[64], top = 0, face = int(k);
-    if (!over) stack[top++] = 0;
+    double best = gap(p, c), lim = (best + 1e-13) * (best + 1e-13);
+    int face = int(k);
+    auto visit = [&](int f) {
+      if (f == int(k) || away(p, box.data() + 6 * f, box.data() + 6 * f + 3) > lim) return;
+      closest(p, tri.data() + 9 * f, tri.data() + 9 * f + 3, tri.data() + 9 * f + 6, cp);
+      const double e = gap(p, cp);
+      if (e < best || (e == best && f < face))
+        best = e, lim = (e + 1e-13) * (e + 1e-13), face = f, c[0] = cp[0], c[1] = cp[1], c[2] = cp[2];
+    };
+    if (!over && list)
+      for (int i = 0; i < count; i++) visit(list[i]);
+    int stack[64], top = 0;
+    if (!over && !list) stack[top++] = 0;
     while (top) {
       const Node &n = nodes[stack[--top]];
-      if (away(n.lo, n.hi) > best * best) continue;
-      for (int i = n.first; i < n.first + n.count; i++) {
-        const int f = order[i];
-        if (f == int(k) || away(box.data() + 6 * f, box.data() + 6 * f + 3) > best * best) continue;
-        closest(p, tri.data() + 9 * f, tri.data() + 9 * f + 3, tri.data() + 9 * f + 6, cp);
-        const double e = gap(p, cp);
-        if (e < best || (e == best && f < face)) best = e, face = f, c[0] = cp[0], c[1] = cp[1], c[2] = cp[2];
-      }
+      if (away(p, n.lo, n.hi) > lim) continue;
+      for (int i = n.first; i < n.first + n.count; i++) visit(order[i]);
       if (n.left < 0) continue;
       const Node &l = nodes[n.left], &r = nodes[n.left + 1];
-      const bool swap = away(l.lo, l.hi) < away(r.lo, r.hi);   // the nearer child last, popped first
+      const bool swap = away(p, l.lo, l.hi) < away(p, r.lo, r.hi);   // the nearer child last, popped first
       stack[top++] = n.left + (swap ? 1 : 0), stack[top++] = n.left + (swap ? 0 : 1);
     }
     if (best > 0.0)   // a point on the surface keeps the normal of its face plane
       for (int a = 0; a < 3; a++) nout[a] = (p[a] - c[a]) / best;
     return best;
+  }
+
+  // The signed distance of p, negative inside; nout (3): the unit normal of the nearest surface point. Inside or on
+  // the hull it is the largest plane value, with the normal of that plane (the first of equal ones); a point whose
+  // largest plane value is at least far keeps that value, a lower bound of its distance. Outside, the distance to the
+  // nearest triangle (of equally near ones the lowest index) and the direction from its nearest point.
+  double distance(const double *p, double *nout, double far = INFINITY) const {
+    size_t k;
+    const double d = planes(p, k);
+    for (int a = 0; a < 3; a++) nout[a] = nrm[3 * k + a];
+    if (!(d > 0.0 && d < far)) return d;
+    return outside(p, k, nout);
+  }
+};
+
+// A grid over a hull and its surroundings. A cell lists the planes and the triangles that can decide the distance
+// of a point in it, so HullTree::distance reads two short lists; the values are those of the tree to the bit. Cells
+// fill on first use, from any thread, and a cell's lists depend on the hull alone.
+class HullCells {
+ public:
+  HullCells() = default;
+  // size: the edge of a cell, raised to keep the grid under most cells; pad: the reach of the grid past the hull
+  explicit HullCells(const HullTree &h, double size = 0.015, double pad = 0.1, double most = 2e6) {
+    double hi[3];
+    for (int a = 0; a < 3; a++) lo_[a] = INFINITY, hi[a] = -INFINITY;
+    for (size_t f = 0; f < h.off.size(); f++)
+      for (int a = 0; a < 3; a++)
+        lo_[a] = std::min(lo_[a], h.box[6 * f + a]), hi[a] = std::max(hi[a], h.box[6 * f + 3 + a]);
+    for (int a = 0; a < 3; a++) lo_[a] -= pad, hi[a] += pad;
+    size_ = std::max(size, std::cbrt((hi[0] - lo_[0]) * (hi[1] - lo_[1]) * (hi[2] - lo_[2]) / most));
+    size_t n = 1;
+    for (int a = 0; a < 3; a++) dim_[a] = long(std::ceil((hi[a] - lo_[a]) / size_)), n *= size_t(dim_[a]);
+    cells_.reset(new std::atomic<Cell *>[n]);
+    for (size_t i = 0; i < n; i++) cells_[i].store(nullptr, std::memory_order_relaxed);
+    count_ = n;
+  }
+  HullCells(HullCells &&o) noexcept { *this = std::move(o); }
+  HullCells &operator=(HullCells &&o) noexcept {
+    clear();
+    std::copy_n(o.lo_, 3, lo_), std::copy_n(o.dim_, 3, dim_);
+    size_ = o.size_, count_ = o.count_, cells_ = std::move(o.cells_), o.count_ = 0;
+    return *this;
+  }
+  ~HullCells() { clear(); }
+
+  // HullTree::distance(p, nout) of the hull h the grid was made for.
+  double distance(const HullTree &h, const double *p, double *nout) const {
+    long i[3];
+    for (int a = 0; a < 3; a++) {
+      const double u = (p[a] - lo_[a]) / size_;
+      if (!(u >= 0.0 && u < double(dim_[a]))) return h.distance(p, nout);
+      i[a] = long(u);
+    }
+    std::atomic<Cell *> &slot = cells_[size_t((i[0] * dim_[1] + i[1]) * dim_[2] + i[2])];
+    const Cell *c = slot.load(std::memory_order_acquire);
+    if (!c) {
+      Cell *made = build(h, i), *seen = nullptr;
+      if (slot.compare_exchange_strong(seen, made, std::memory_order_acq_rel)) c = made;
+      else std::free(made), c = seen;   // another thread filled it with the same lists
+    }
+    double d = -INFINITY;
+    size_t k = 0;
+    for (int j = 0; j < c->planes; j++)
+      if (const double v = h.plane(p, size_t(c->idx[j])); v > d) d = v, k = size_t(c->idx[j]);
+    for (int a = 0; a < 3; a++) nout[a] = h.nrm[3 * k + a];
+    if (!(d > 0.0)) return d;
+    return h.outside(p, k, nout, c->idx + c->planes, c->tris);
+  }
+
+ private:
+  struct Cell {
+    int planes, tris;
+    int idx[1];   // the planes, then the triangles, each ascending
+  };
+  double lo_[3] = {0, 0, 0}, size_ = 1.0;
+  long dim_[3] = {0, 0, 0};
+  size_t count_ = 0;
+  std::unique_ptr<std::atomic<Cell *>[]> cells_;
+
+  void clear() {
+    for (size_t i = 0; i < count_; i++) std::free(cells_[i].load(std::memory_order_relaxed));
+    count_ = 0;
+  }
+
+  // The lists of the cell i. A plane is listed when its value somewhere in the cell reaches the largest of the
+  // planes' least values there, so the largest value of any point of the cell is on the list. A triangle is listed
+  // when its box is no farther from the cell than the triangle nearest the centre is from the cell's farthest
+  // point. Both with a margin over the rounding of the cell of a point and of the bounds.
+  Cell *build(const HullTree &h, const long *i) const {
+    const size_t F = h.off.size();
+    const double half = 0.5 * size_ + 1e-9;
+    double ctr[3], clo[3], chi[3];
+    for (int a = 0; a < 3; a++) ctr[a] = lo_[a] + (double(i[a]) + 0.5) * size_, clo[a] = ctr[a] - half, chi[a] = ctr[a] + half;
+    std::vector<double> v(2 * F);
+    double least = -INFINITY, most = -INFINITY;
+    for (size_t f = 0; f < F; f++) {
+      const double spread = half * (std::fabs(h.nx[f]) + std::fabs(h.ny[f]) + std::fabs(h.nz[f]));
+      v[f] = h.plane(ctr, f), v[F + f] = spread;
+      least = std::max(least, v[f] - spread), most = std::max(most, v[f] + spread);
+    }
+    std::vector<int> idx;
+    for (size_t f = 0; f < F; f++)
+      if (v[f] + v[F + f] >= least - 1e-9) idx.push_back(int(f));
+    const int planes = int(idx.size());
+    if (most > -1e-9) {   // a point of the cell can be outside the hull
+      double best = INFINITY, c[3];
+      for (size_t f = 0; f < F; f++) {
+        if (HullTree::away(ctr, h.box.data() + 6 * f, h.box.data() + 6 * f + 3) > best * best) continue;
+        closest(ctr, h.tri.data() + 9 * f, h.tri.data() + 9 * f + 3, h.tri.data() + 9 * f + 6, c);
+        best = std::min(best, gap(ctr, c));
+      }
+      const double reach = best + std::sqrt(3.0) * half + 1e-9;
+      for (size_t f = 0; f < F; f++) {
+        const double *b = h.box.data() + 6 * f;
+        double s = 0.0;
+        for (int a = 0; a < 3; a++) {
+          const double e = std::max(std::max(b[a] - chi[a], clo[a] - b[3 + a]), 0.0);
+          s += e * e;
+        }
+        if (s <= reach * reach) idx.push_back(int(f));
+      }
+    }
+    Cell *cell = static_cast<Cell *>(std::malloc(sizeof(Cell) + idx.size() * sizeof(int)));
+    cell->planes = planes, cell->tris = int(idx.size()) - planes;
+    std::copy(idx.begin(), idx.end(), cell->idx);
+    return cell;
   }
 };
 

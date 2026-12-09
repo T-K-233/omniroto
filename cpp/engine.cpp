@@ -323,7 +323,8 @@ class Engine {
     for (nb::handle h : nb::cast<nb::list>(s["calm"])) {
       nb::tuple o = nb::cast<nb::tuple>(h);
       calm_.push_back({roto::HullTree(vec<double>(o[0]), vec<double>(o[1]), vec<double>(o[2])), mat(o[3], 3),
-                       mat(o[4], 9)});
+                       mat(o[4], 9), roto::HullCells()});
+      calm_.back().cells = roto::HullCells(calm_.back().hull);
     }
     const int n = std::max(1, std::min(omp_get_max_threads(), nb::cast<int>(s["threads"])));
     ctx_.resize(size_t(n));
@@ -1623,7 +1624,7 @@ class Engine {
         for (size_t k = k0; k < k1; k++) {
           const Vector3d x = Ro.transpose() * (f.p.row(G.slot[k]) - o.pos.row(t)).transpose();
           double nl[3];
-          const double dist = o.hull.distance(x.data(), nl);
+          const double dist = o.cells.distance(o.hull, x.data(), nl);
           c.gap_n.row(long(k)) = (Ro * Map<const Vector3d>(nl)).transpose();
           f.gap += huber(dist - G.target[k], G.w[k], con_delta_, hg, hc);
           c.gap_g.push_back(hg), c.gap_c.push_back(hc);
@@ -1686,11 +1687,22 @@ class Engine {
       const Csr &L = mesh_[size_t(t)];
       const long M = long(mesh_sel_.size()), R = long(L.ptr.size()) - 1;
       c.J.resize(3 * M, nv), c.JE.setZero(3 * R, nv);
-      for (long j = 0; j < M; j++)
-        for (int a = 0; a < 3; a++) slot_row(mesh_sel_[size_t(j)], Vector3d::Unit(a), c.J.row(3 * j + a).data());
+      for (long j = 0; j < M; j++) {   // the rows of a slot: its velocity Jp + Jr x r
+        const long k = mesh_sel_[size_t(j)];
+        const int64_t b = slot_bid_[size_t(k)];
+        const double *Jp = f.jacp.data() + b * 3 * nv, *Jr = f.jacr.data() + b * 3 * nv;
+        const double rx = f.r(k, 0), ry = f.r(k, 1), rz = f.r(k, 2);
+        double *__restrict o = c.J.data() + 3 * j * nv;
+        for (long i = 0; i < nv; i++) {
+          const double wx = Jr[i], wy = Jr[nv + i], wz = Jr[2 * nv + i];
+          o[i] = Jp[i] + (wy * rz - wz * ry);
+          o[nv + i] = Jp[nv + i] + (wz * rx - wx * rz);
+          o[2 * nv + i] = Jp[2 * nv + i] + (wx * ry - wy * rx);
+        }
+      }
       const long w3 = 3 * nv;   // three rows of a slot, side by side
       for (long r = 0; r < R; r++) {
-        double *je = c.JE.data() + r * w3;
+        double *__restrict je = c.JE.data() + r * w3;
         for (int64_t k = L.ptr[size_t(r)]; k < L.ptr[size_t(r) + 1]; k++) {
           const double v = L.val[size_t(k)], *js = c.J.data() + L.idx[size_t(k)] * w3;
           for (long i = 0; i < w3; i++) je[i] += v * js[i];
@@ -1850,9 +1862,10 @@ class Engine {
     VecI obj, off, slot;
     std::vector<double> w, target, coef;
   };
-  struct Calm {   // an object at its filtered poses: its hull, pos (T, 3), rot (T, 9)
+  struct Calm {   // an object at its filtered poses: its hull, pos (T, 3), rot (T, 9); the cells of its hull
     roto::HullTree hull;
     RowMat pos, rot;
+    roto::HullCells cells;
   };
 
   const mjModel *m_ = nullptr;
@@ -1950,19 +1963,23 @@ nb::tuple band_qp(In<-1, -1, -1> H, In<-1, -1> g, In<-1> lam, In<-1, -1> c, In<-
 }
 
 // hull.Hull.signed_distance of the points x (n, 3) to the hull of the faces nrm (F, 3), off (F), tri (F, 3, 3) ->
-// (distance (n), normal (n, 3)), on `threads` threads (roto::HullTree::distance).
-nb::tuple hull_distance(In<-1, 3> x, double far, In<-1, 3> nrm, In<-1> off, In<-1, 3, 3> tri, int threads) {
+// (distance (n), normal (n, 3)), on `threads` threads (roto::HullTree::distance). cell > 0: through a grid of cells
+// of that edge (roto::HullCells), which takes no far.
+nb::tuple hull_distance(In<-1, 3> x, double far, In<-1, 3> nrm, In<-1> off, In<-1, 3, 3> tri, int threads,
+                        double cell) {
   const size_t n = x.shape(0), F = nrm.shape(0);
   if (!F || off.shape(0) != F || tri.shape(0) != F) throw nb::value_error("hull_distance: the face arrays differ in length");
   const roto::HullTree tree(std::vector<double>(nrm.data(), nrm.data() + 3 * F), std::vector<double>(off.data(), off.data() + F),
                             std::vector<double>(tri.data(), tri.data() + 9 * F));
+  const roto::HullCells cells = cell > 0.0 ? roto::HullCells(tree, cell) : roto::HullCells();
   roto::Out dist = roto::new_array({n}), normal = roto::new_array({n, size_t(3)});
   const double *xs = x.data();
   double *ds = dist.data(), *ns = normal.data();
   {
     nb::gil_scoped_release release;
 #pragma omp parallel for schedule(static, 256) num_threads(std::max(threads, 1)) if (threads > 1 && n > 4096)
-    for (size_t i = 0; i < n; i++) ds[i] = tree.distance(xs + 3 * i, ns + 3 * i, far);
+    for (size_t i = 0; i < n; i++)
+      ds[i] = cell > 0.0 ? cells.distance(tree, xs + 3 * i, ns + 3 * i) : tree.distance(xs + 3 * i, ns + 3 * i, far);
   }
   return nb::make_tuple(dist, normal);
 }
@@ -2004,7 +2021,7 @@ void bind_engine(nb::module_ &m) {
   using nb::arg;
   m.def("band_qp", &band_qp, "The step QP of stacked stages (ocp.solve_step).");
   m.def("hull_distance", &hull_distance, arg("x"), arg("far"), arg("nrm"), arg("off"), arg("tri"), arg("threads") = 1,
-        "hull.Hull.signed_distance -> (dist (n,), normal (n, 3)).");
+        arg("cell") = 0.0, "hull.Hull.signed_distance -> (dist (n,), normal (n, 3)).");
   m.def("pair_distances", &pair_distances, arg("model"), arg("data"), arg("flat"), arg("cutoff"),
         "collision.CollisionPairs.query -> (dist, p1, p2, lower, grad).");
   m.def("huber", &huber_rows, arg("r"), arg("w"), arg("delta"), "retarget.contacts.huber of 1-D r and w.");

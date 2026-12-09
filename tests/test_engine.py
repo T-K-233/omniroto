@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 import conftest
-from roto import ground, ocp
+from roto import _core, ground, ocp
 from roto.hull import Hull, closest_on_triangles
 from roto.retarget import SqpConfig, objects
 from roto.retarget.solver import Solver
@@ -96,6 +96,23 @@ def test_hull_distance_is_the_least_triangle_distance(seed, monkeypatch):
     monkeypatch.setenv("ROTO_THREADS", "4")
     for a, b in zip(h.signed_distance(x), (d, n)):
         assert np.array_equal(a, b)
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_the_cells_of_a_hull_give_the_distance_of_its_tree(seed):
+    """Through a grid of cells with short lists of planes and triangles (the gap rows of the engine) the distance and
+    the normal are those of the tree to the bit: inside, outside, past the grid, at any cell size and thread count."""
+    rng = np.random.default_rng(seed)
+    size = rng.uniform(0.05, 0.3, size=3)
+    h = Hull(rng.normal(size=(int(rng.integers(4, 400)), 3)) * size)
+    x = rng.normal(size=(20000, 3)) * size * rng.uniform(0.6, 2.5)
+    x[:4000] = h.vertices[rng.integers(0, len(h.vertices), 4000)] + rng.normal(size=(4000, 3)) * 1e-3   # by the corners
+    x[4000:4200] = h.vertices[rng.integers(0, len(h.vertices), 200)]
+    d, n = _core.hull_distance(x, np.inf, *h._faces, 1)
+    assert (d > 0).sum() > 2000 and (d < 0).sum() > 200
+    for cell, threads in ((0.01, 1), (0.01, 4), (0.003, 2), (0.05, 2)):
+        dc, nc = _core.hull_distance(x, np.inf, *h._faces, threads, cell)
+        assert np.array_equal(dc, d) and np.array_equal(nc, n)
 
 
 @pytest.mark.parametrize("seed", range(2))
