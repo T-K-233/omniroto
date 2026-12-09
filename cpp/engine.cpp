@@ -1,5 +1,7 @@
-// The frame evaluation of the retargeting problem (retarget/solver.py, Solver.frame) and its pass over the frames of
-// a clip on every core: tracking, ground and collision distances, contact rows and the rows of the step QP.
+// The engine of the solver (retarget/solver.py, retarget/warm.py): the frame evaluation and its pass over the frames
+// of a clip on every core (tracking, ground and collision distances, contact rows), the stages of the step QPs, the
+// trials of the line search, the frame problems of the warm start and the root shift out of the ground; and the
+// bindings of the step QP (qp.hpp), the hull distance (hull.hpp) and the pair distances by themselves.
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -471,7 +473,7 @@ class Engine {
           std::copy_n(qs, nq, qt);
           restore_ground(c, qt);
           if (qt[0] == qs[0] && qt[1] == qs[1] && qt[2] == qs[2]) continue;
-          // Solver.ground_misses: the pairs of the step before its shift without a row in its stage
+          // The missed pairs: the pairs of the step before its shift without a row in its stage
           std::copy_n(qs, nq, c.d->qpos);
           mj_kinematics(m_, c.d);
           ground_query(c.d, ground_margin_ + ground_near_, c.f, Vector3d::Zero());
@@ -501,7 +503,7 @@ class Engine {
     return n;
   }
 
-  // The collision rows of Solver.trial_rows at the trial poses q_step = q (+) step join the stages of the frames ->
+  // The collision rows of the trial poses q_step = q (+) step join the stages of the frames ->
   // rows added.
   long add_trial_rows(roto::Ints frames, roto::In<-1, -1> q_step, roto::In<-1, -1> step) {
     long n = 0;
@@ -513,7 +515,7 @@ class Engine {
     return n;
   }
 
-  // Solver.correction_stages: the stages of the second-order correction of the full step dq to q_full = q (+) dq,
+  // The stages of the second-order correction of the full step dq to q_full = q (+) dq,
   // before its root shift; frames also get the rows of trial_rows at the full step. step_qp(delta, true) solves them.
   void correct(roto::In<-1, -1> q_full, roto::In<-1, -1> dq, roto::Ints frames) {
     check(q_full);
@@ -694,6 +696,18 @@ class Engine {
                                                        nullptr);
     }
     return nb::make_tuple(frame, pair);
+  }
+
+  // Solver.clip_hinges of the hinge values qh.
+  roto::Out clip(roto::In<-1> qh) {
+    const size_t nh = hinge_q_.size();
+    if (qh.shape(0) != nh) throw nb::value_error("clip: one value per hinge");
+    VectorXd q = VectorXd::Zero(m_->nq);
+    for (size_t h = 0; h < nh; h++) q[hinge_q_[h]] = qh.data()[h];
+    clip_hinges(ctx_[0], q.data(), hinge_lo_.data(), hinge_hi_.data());
+    roto::Out out = new_array({nh});
+    for (size_t h = 0; h < nh; h++) out.data()[h] = q[hinge_q_[h]];
+    return out;
   }
 
   // Solver.restore_ground of the poses q (F, nq), on every core.
@@ -972,7 +986,7 @@ class Engine {
     point_row(f.jacp.data() + b * 3 * nv_, f.jacr.data() + b * 3 * nv_, nv_, f.r.row(k).transpose(), u, out);
   }
 
-  // Solver.ground_rows of the linearised frame c.f over the step box [lx, ux] into st.
+  // The ground rows of the linearised frame c.f over the step box [lx, ux] into st.
   void ground_rows(Ctx &c, const double *lx, const double *ux, Stage &st) const {
     const Frame &f = c.f;
     for (int64_t i : undominated(c, f, lx, ux)) {
@@ -1054,7 +1068,7 @@ class Engine {
       for (size_t h = 0; h < nh; h++) st.lten[r] -= ten_Ah_(r, long(h)) * q[hinge_q_[h]];
   }
 
-  // Solver.missed_pairs of the frame f in the stage st -> whether any; sample (n, 2) and hull.
+  // The pairs of the frame f under the margin without a row in the stage st -> whether any; sample (n, 2) and hull.
   bool missed_pairs(const Frame &f, const Stage &st, VecI &sample, VecI &hull) const {
     const double low = ground_margin_ - k_.hard_tol;
     sample.clear(), hull.clear();
@@ -1082,7 +1096,7 @@ class Engine {
       mj_jacBody(m_, d, c.f.jacp.data() + b * 3 * nv_, c.f.jacr.data() + b * 3 * nv_, b);
   }
 
-  // Solver.add_ground_rows: the rows of the (sample, box) pairs sample and of the hull pairs hull, linearised at the
+  // The rows of the (sample, box) pairs sample and of the hull pairs hull, linearised at the
   // iterate q of the stage st of frame t, join it.
   void add_ground_rows(Ctx &c, int t, Stage &st, const double *q, const VecI &sample, const VecI &hull) const {
     pose(c, t, q, true);
@@ -1106,7 +1120,7 @@ class Engine {
     for (int64_t i : hull) push_hull_row(c, st, rec, i);
   }
 
-  // Solver.trial_rows at the rejected trial pose q_trial = q (+) step of frame t: its ground rows (ground) and its
+  // The rows of the rejected trial pose q_trial = q (+) step of frame t: its ground rows (ground) and its
   // collision rows (coll) join st -> rows added.
   int trial_rows(Ctx &c, int t, const double *q_trial, const VectorXd &step, bool ground, double w_coll,
                  std::array<Kept, 2> &kept, Stage &st) {
@@ -1224,7 +1238,7 @@ class Engine {
     std::vector<double> G, b, lift;
   };
 
-  // Solver.shift_rows at the pose of c.d translated by shift -> whether every pair clears.
+  // The rows of the root shift at the pose of c.d translated by shift -> whether every pair clears.
   bool shift_rows(Ctx &c, const Vector3d &shift, Rows &R) const {
     mjData *d = c.d;
     Frame &f = c.f;
@@ -1275,7 +1289,7 @@ class Engine {
     return clear;
   }
 
-  // solver.least_translation: the least-norm d with G d >= b; rows that no d holds together give way to their lift
+  // The least-norm d with G d >= b; rows that no d holds together give way to their lift
   // rows, the one of least lift first, in place.
   static Vector3d least_translation(Rows &R) {
     Vector3d x;
@@ -1290,7 +1304,7 @@ class Engine {
     }
   }
 
-  // Solver.descend -> whether a shift clears; best: the shift.
+  // One descent of the root shift -> whether a shift clears; best: the shift.
   bool descend(Ctx &c, Rows R, Vector3d &best) const {
     Vector3d d = least_translation(R);
     bool found = false;
@@ -1473,7 +1487,6 @@ class Engine {
     }
     if (!jac) return tm;
     // the exact gradient of the smoothness on the root rotation less its model in the step QP
-    // (solver.smooth_rotation_gradient)
     for (long t = 0; t + 1 < T; t++) {
       Eigen::Matrix<double, 3, 3, Eigen::RowMajor> A, B;
       mjd_subQuat(q + (t + 1) * nq + 3, q + t * nq + 3, A.data(), B.data());
@@ -1676,7 +1689,7 @@ class Engine {
     lap(6);
   }
 
-  // Solver.FloorSamples.heights: the ground distance of every floor sample (the bound of its body when the body is
+  // The ground distance of every floor sample (the bound of its body when the body is
   // beyond reach) and the (sample, box) pairs under reach.
   void ground_query(const mjData *d, double reach, Frame &f, const Vector3d &shift) const {
     const size_t B = fs_bodies_.size(), N = fs_bid_.size(), P = size_t(boxes_.rows());
@@ -1715,8 +1728,8 @@ class Engine {
     }
   }
 
-  // Solver.FloorSamples.undominated: the pairs of f that no other pair of the same body, box and face dominates over
-  // the step box [lx, ux] -> their positions, ascending (cpp/frame.cpp, ground_undominated).
+  // The pairs of f that no other pair of the same body, box and face dominates over
+  // the step box [lx, ux] -> their positions, ascending (ground_undominated).
   VecI undominated(const Ctx &c, const Frame &f, const double *lx, const double *ux) const {
     const size_t n = f.gs.size(), nv = size_t(nv_);
     VecI keep;
@@ -1849,9 +1862,120 @@ class Engine {
   std::vector<std::vector<std::array<Kept, 2>>> wcache_;   // and of each concurrent pass of the warm start
 };
 
+// ------------------------------------------------------------------------------------- the kernels by themselves
+using roto::In;
+using roto::Ints;
+
+// roto::BandQp::solve of T stages of n steps from stacked arrays: H (T, n, n), g, lx, ux (T, n); lam (n) and c
+// (T, n), the second differences (T = 1: unused); hinge, the dofs of the velocity rows vlo, vhi (T - 1, hinges); the
+// contact rows conC, conD (rows, n), con_grad, con_curv of stage t at con_off[t] .. con_off[t + 1], the hard rows and
+// the L1 rows likewise -> (x (T, n), status, iterations, multipliers of the lower and upper box sides (T, n) and of
+// the hard rows, (stationarity, inequality and complementarity residuals)), on `threads` threads.
+nb::tuple band_qp(In<-1, -1, -1> H, In<-1, -1> g, In<-1> lam, In<-1, -1> c, In<-1, -1> lx, In<-1, -1> ux, Ints hinge,
+                  In<-1, -1> vlo, In<-1, -1> vhi, Ints con_off, In<-1, -1> conC, In<-1, -1> conD, In<-1> con_grad,
+                  In<-1> con_curv, Ints hard_off, In<-1, -1> hardC, In<-1> hardl, Ints soft_off, In<-1, -1> softC,
+                  In<-1> softl, In<-1> softw, int threads) {
+  const long T = long(H.shape(0)), n = long(H.shape(1)), nh = long(hinge.shape(0));
+  std::vector<roto::QpStage> st{size_t(T)};
+  auto rows = [&](const double *p, const int64_t *off, long t) {
+    return Map<const RowMat>(p + off[t] * n, off[t + 1] - off[t], n);
+  };
+  auto seg = [&](const double *p, const int64_t *off, long t) {
+    return Map<const VectorXd>(p + off[t], off[t + 1] - off[t]);
+  };
+  for (long t = 0; t < T; t++) {
+    roto::QpStage &s = st[size_t(t)];
+    s.H = Map<const RowMat>(H.data() + t * n * n, n, n);
+    s.g = Map<const VectorXd>(g.data() + t * n, n);
+    s.lx = Map<const VectorXd>(lx.data() + t * n, n), s.ux = Map<const VectorXd>(ux.data() + t * n, n);
+    s.hard = rows(hardC.data(), hard_off.data(), t), s.lhard = seg(hardl.data(), hard_off.data(), t);
+    s.soft = rows(softC.data(), soft_off.data(), t), s.lsoft = seg(softl.data(), soft_off.data(), t);
+    s.wsoft = seg(softw.data(), soft_off.data(), t);
+    if (t + 1 == T) continue;
+    s.conC = rows(conC.data(), con_off.data(), t), s.conD = rows(conD.data(), con_off.data(), t);
+    s.cgrad = seg(con_grad.data(), con_off.data(), t), s.ccurv = seg(con_curv.data(), con_off.data(), t);
+    if (nh) s.vlo = Map<const VectorXd>(vlo.data() + t * nh, nh), s.vhi = Map<const VectorXd>(vhi.data() + t * nh, nh);
+  }
+  const VectorXd lamv = Map<const VectorXd>(lam.data(), long(lam.shape(0)));
+  const RowMat cm = Map<const RowMat>(c.data(), long(c.shape(0)), long(c.shape(1)));
+  roto::QpOut out;
+  {
+    nb::gil_scoped_release release;
+    roto::BandQp qp;
+    qp.threads = threads;
+    qp.solve(st, T > 2 ? &lamv : nullptr, T > 2 ? &cm : nullptr, std::vector<int64_t>(hinge.data(), hinge.data() + nh),
+             roto::QpArgs(), out);
+  }
+  auto arr = [](const VectorXd &v, std::initializer_list<size_t> shape) {
+    roto::Out a = roto::new_array(shape);
+    std::copy_n(v.data(), v.size(), a.data());
+    return a;
+  };
+  const size_t N = size_t(T), nn = size_t(n);
+  return nb::make_tuple(arr(out.x, {N, nn}), out.status, out.iters, arr(out.zl, {N, nn}), arr(out.zu, {N, nn}),
+                        arr(out.zhard, {size_t(out.zhard.size())}),
+                        nb::make_tuple(out.res_stat, out.res_ineq, out.res_comp));
+}
+
+// hull.Hull.signed_distance of the points x (n, 3) to the hull of the faces nrm (F, 3), off (F), tri (F, 3, 3) ->
+// (distance (n), normal (n, 3)), on `threads` threads (roto::HullTree::distance).
+nb::tuple hull_distance(In<-1, 3> x, double far, In<-1, 3> nrm, In<-1> off, In<-1, 3, 3> tri, int threads) {
+  const size_t n = x.shape(0), F = nrm.shape(0);
+  if (!F || off.shape(0) != F || tri.shape(0) != F) throw nb::value_error("hull_distance: the face arrays differ in length");
+  const roto::HullTree tree(std::vector<double>(nrm.data(), nrm.data() + 3 * F), std::vector<double>(off.data(), off.data() + F),
+                            std::vector<double>(tri.data(), tri.data() + 9 * F));
+  roto::Out dist = roto::new_array({n}), normal = roto::new_array({n, size_t(3)});
+  const double *xs = x.data();
+  double *ds = dist.data(), *ns = normal.data();
+  {
+    nb::gil_scoped_release release;
+#pragma omp parallel for schedule(static, 256) num_threads(std::max(threads, 1)) if (threads > 1 && n > 4096)
+    for (size_t i = 0; i < n; i++) ds[i] = tree.distance(xs + 3 * i, ns + 3 * i, far);
+  }
+  return nb::make_tuple(dist, normal);
+}
+
+// collision.CollisionPairs.query: the distances of the body pairs `flat` (CollisionPairs.flat) in the pose of data
+// (after mj_kinematics), capped at the cutoff -> (dist (P), witness points p1 and p2 (P, 3), lower bounds (P),
+// gradients d dist / dq (P, nv)).
+nb::tuple pair_distances(uintptr_t model, uintptr_t data, nb::dict flat, double cutoff) {
+  const mjModel *m = reinterpret_cast<const mjModel *>(model);
+  mjData *d = reinterpret_cast<mjData *>(data);
+  const PairSet set(flat);
+  PoseDist out;
+  set.query(m, d, cutoff, PoseDist(), out);
+  const size_t P = set.size(), nv = size_t(m->nv);
+  mj_comPos(m, d);
+  std::vector<double> jacp(size_t(m->nbody) * 3 * nv, 0.0), jacr(jacp.size(), 0.0), tmp(nv);
+  for (int b = 1; b < m->nbody; b++) mj_jacBody(m, d, jacp.data() + b * 3 * nv, jacr.data() + b * 3 * nv, b);
+  roto::Out dist = roto::new_array({P}), p1 = roto::new_array({P, size_t(3)}), p2 = roto::new_array({P, size_t(3)}),
+            lower = roto::new_array({P}), grad = roto::new_array({P, nv});
+  std::copy_n(out.dist.data(), P, dist.data()), std::copy_n(out.lower.data(), P, lower.data());
+  std::copy_n(out.p1.data(), 3 * P, p1.data()), std::copy_n(out.p2.data(), 3 * P, p2.data());
+  for (size_t i = 0; i < P; i++)
+    set.gradient(d, jacp.data(), jacr.data(), long(nv), out, long(i), grad.data() + i * nv, tmp.data());
+  return nb::make_tuple(dist, p1, p2, lower, grad);
+}
+
+// retarget.contacts.huber of n residuals r with slopes w -> (value, gradient, curvature).
+nb::tuple huber_rows(In<-1> r, In<-1> w, double delta) {
+  const size_t n = r.shape(0);
+  if (w.shape(0) != n) throw nb::value_error("huber: one slope per residual");
+  roto::Out v = roto::new_array({n}), g = roto::new_array({n}), c = roto::new_array({n});
+  for (size_t i = 0; i < n; i++) v.data()[i] = huber(r.data()[i], w.data()[i], delta, g.data()[i], c.data()[i]);
+  return nb::make_tuple(v, g, c);
+}
+
 }  // namespace
 
 void bind_engine(nb::module_ &m) {
+  using nb::arg;
+  m.def("band_qp", &band_qp, "The step QP of stacked stages (ocp.solve_step).");
+  m.def("hull_distance", &hull_distance, arg("x"), arg("far"), arg("nrm"), arg("off"), arg("tri"), arg("threads") = 1,
+        "hull.Hull.signed_distance -> (dist (n,), normal (n, 3)).");
+  m.def("pair_distances", &pair_distances, arg("model"), arg("data"), arg("flat"), arg("cutoff"),
+        "collision.CollisionPairs.query -> (dist, p1, p2, lower, grad).");
+  m.def("huber", &huber_rows, arg("r"), arg("w"), arg("delta"), "retarget.contacts.huber of 1-D r and w.");
   nb::class_<Engine>(m, "Engine")
       .def(nb::init<nb::dict>())
       .def("frame", &Engine::frame)
@@ -1870,6 +1994,7 @@ void bind_engine(nb::module_ &m) {
       .def("sequential", &Engine::sequential)
       .def("pick_terms", &Engine::pick_terms)
       .def("restore", &Engine::restore)
+      .def("clip", &Engine::clip)
       .def("qp_counts", &Engine::qp_counts)
       .def("seconds", &Engine::seconds);
 }

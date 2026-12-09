@@ -6,7 +6,7 @@ from typing import NamedTuple
 import mujoco
 import numpy as np
 
-from . import _core, kin
+from . import _core
 from .kin import is_collision_geom
 
 MIN_JOINT_DISTANCE = 3   # body pairs closer than this on the weld-collapsed tree are never scored (``tree_pairs``)
@@ -108,6 +108,9 @@ class PoseDistances(NamedTuple):
     p2: np.ndarray       # (P, 3) witness point on body 2
     lower: np.ndarray    # (P,) lower bound of every distance: dist under the cutoff; at the cap the larger of the
                          # cutoff and the smallest bounding sphere and box gap of its geom pairs
+    grad: np.ndarray     # (P, nv) d dist / dq = u^T (J_p2 - J_p1), J_p the Jacobian of a witness point fixed in its
+                         # body and u the unit vector from witness point 1 to 2, sign flipped when the pair penetrates
+                         # so that dist = u . (p2 - p1); zero at the cap or for coincident witness points
 
 
 def rest_clearance(model: mujoco.MjModel, pairs: "CollisionPairs", rest_qpos: np.ndarray, margin: float) -> np.ndarray:
@@ -123,13 +126,13 @@ def rest_clearance(model: mujoco.MjModel, pairs: "CollisionPairs", rest_qpos: np
 
 
 class CollisionPairs:
-    """Distances and gradients of body pairs: ``tree_pairs`` of the model, or ``body_pairs`` (P, 2). A pair uses the
+    """Distances of body pairs: ``tree_pairs`` of the model, or ``body_pairs`` (P, 2). A pair uses the
     collision geoms of its bodies, or its ``geom_pairs`` entry (geoms of body 1, geoms of body 2).
 
     A pair distance is the smallest distance of its geom pairs, capped at the query cutoff. A cutoff at the largest
     pair margin gives the exact violation max(margin - dist, 0) of every pair and skips most geom queries.
 
-    Broad phase (C++, ``_core.Pairs``, cpp/pairs.cpp): the bounding-sphere gap and the oriented-box gap (the largest
+    Broad phase (C++, ``PairSet``, cpp/engine.cpp): the bounding-sphere gap and the oriented-box gap (the largest
     gap along the face normals of either box) bound a geom distance from below. A body pair queries its geom pairs in
     the order of these bounds and skips one whose bound is at least the smallest distance so far; the others use that
     distance, while positive, as the ``mj_geomDistance`` cutoff. A result under a cutoff is the same at any higher
@@ -148,48 +151,21 @@ class CollisionPairs:
         # flat geom-pair arrays, pair-major, for the broad phase
         gp = [(g1, g2, i) for i, (ga, gb) in enumerate(self.geom_pairs) for g1 in ga for g2 in gb]
         gp_a, gp_b, gp_pair = np.array(gp, dtype=int).reshape(-1, 3).T.copy()
-        self._gp_count = np.bincount(gp_pair, minlength=len(self.body_pairs))
-        self._gp_start = np.cumsum(self._gp_count) - self._gp_count
+        count = np.bincount(gp_pair, minlength=len(self.body_pairs))
         swap = model.geom_type[gp_a] > model.geom_type[gp_b]   # call order: lower geom type first
-        self.flat = dict(gp_a=gp_a, gp_b=gp_b, gp_pair=gp_pair, gp_swap=swap, gp_start=self._gp_start,
-                         gp_count=self._gp_count, body_pairs=self.body_pairs.reshape(-1, 2))   # for _fast.Engine
-        self._pairs = _core.Pairs(   # per geom the bounding radius and the box centre and half sizes
-            gp_a, gp_b, gp_pair, swap, self._gp_start, self._gp_count, np.asarray(model.geom_rbound, dtype=float),
-            np.ascontiguousarray(model.geom_aabb[:, :3], dtype=float),
-            np.ascontiguousarray(model.geom_aabb[:, 3:], dtype=float))
+        self.flat = {k: np.ascontiguousarray(v, dtype=bool if k == "gp_swap" else np.int64) for k, v in dict(
+            gp_a=gp_a, gp_b=gp_b, gp_pair=gp_pair, gp_swap=swap, gp_start=np.cumsum(count) - count, gp_count=count,
+            body_pairs=self.body_pairs.reshape(-1, 2)).items()}
 
     def __len__(self) -> int:
         return len(self.body_pairs)
 
-    def query(self, model: mujoco.MjModel, data: mujoco.MjData, cutoff: float, known: PoseDistances | None = None,
-              pairs: np.ndarray | None = None) -> PoseDistances:
-        """Pair distances of the current pose of ``data`` at ``cutoff`` (``PoseDistances``). With ``pairs`` only those
-        pairs are queried; the others read the cutoff, or their distance in ``known``.
-
-        ``known`` is an earlier query of the same pose. A result below both cutoffs is the same at either, so
-        ``known`` answers any cutoff up to its own, with its lower bounds; a higher cutoff queries only its capped pairs
-        whose lower bound is under the new cutoff. Runs in C++ (``_core.Pairs.query``)."""
+    def query(self, model: mujoco.MjModel, data: mujoco.MjData, cutoff: float) -> PoseDistances:
+        """Pair distances and gradients of the current pose of ``data`` (after ``mj_kinematics``) at ``cutoff``
+        (``PoseDistances``); in C++ (cpp/engine.cpp, ``PairSet``)."""
         cutoff = float(cutoff)
-        return PoseDistances(cutoff, *self._pairs.query(
-            model._address, data._address, cutoff, known,
-            None if pairs is None else np.asarray(pairs, dtype=np.int64).ravel()))
+        return PoseDistances(cutoff, *_core.pair_distances(model._address, data._address, self.flat, cutoff))
 
     def distances(self, model: mujoco.MjModel, data: mujoco.MjData, cutoff: float = DISTMAX) -> np.ndarray:
         """(P,) signed distances of the pairs in the current pose, capped at ``cutoff``."""
         return self.query(model, data, cutoff).dist
-
-    def gradients(self, model: mujoco.MjModel, data: mujoco.MjData, body_jacs: kin.BodyJacobians, rec: PoseDistances,
-                  pairs: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
-        """``(dist (P,), grad (P, n))`` of the query ``rec`` of the current pose, n the columns of ``body_jacs`` (the
-        ``kin.BodyJacobians`` of the pose); with ``pairs``, (K,) and (K, n) for those pairs in their order.
-
-        ``dist`` is capped at the cutoff. ``grad = d dist / dq = u^T (J_p2 - J_p1)``, J_p the Jacobian of a witness
-        point fixed in its body and u the unit vector from witness point 1 to 2, sign flipped when the pair penetrates
-        so that dist = u . (p2 - p1). It is zero at the cap or for coincident witness points.
-        """
-        cutoff, dist, p1, p2, body_pairs = rec.cutoff, rec.dist, rec.p1, rec.p2, self.body_pairs
-        if pairs is not None:
-            pairs = np.asarray(pairs, dtype=int)
-            dist, p1, p2, body_pairs = dist[pairs], p1[pairs], p2[pairs], body_pairs[pairs]
-        return dist, _core.pair_gradients(body_jacs.jacp, body_jacs.jacr, data.xpos, body_pairs, p1, p2, dist,
-                                          float(cutoff))

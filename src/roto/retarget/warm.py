@@ -1,5 +1,5 @@
 """Sequential warm start (``sequential_warm_start``): the clip's own problem solved frame by frame (``FrameProblem``:
-Gauss-Newton steps, one HPIPM dense QP each, a box trust region and a line search on the exact L1 merit) in three
+Gauss-Newton steps, one dense QP each, a box trust region and a line search on the exact L1 merit) in three
 passes, a per-frame pick among them by the objective of the trajectory problem, a blend at each switch and a re-solve
 of every blended frame in the ground."""
 import copy

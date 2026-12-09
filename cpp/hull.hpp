@@ -1,5 +1,5 @@
 // The signed distance of a point to a convex hull (hull.Hull.signed_distance), shared by the Python binding
-// (fast.cpp) and the frame evaluation (engine.cpp).
+// and the frame evaluation (engine.cpp).
 #pragma once
 
 #include <algorithm>

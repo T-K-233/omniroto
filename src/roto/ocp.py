@@ -11,14 +11,14 @@ Rows of stage k: hard rows (C dq_k >= l: ground rows, then tendon rows), collisi
 weight per row).
 
 The Hessian is block-pentadiagonal in the frames. A primal-dual interior-point method (Mehrotra's
-predictor-corrector) factors it frame by frame (``roto._fast.band_qp``, cpp/qp.hpp).
+predictor-corrector) factors it frame by frame (``roto._core.band_qp``, cpp/qp.hpp).
 """
 import time
 from dataclasses import dataclass
 
 import numpy as np
 
-from . import _fast
+from . import _core
 
 ROW_INSET = 0.1      # an unreachable hard row moves to this fraction inside its reachable range
 
@@ -50,26 +50,6 @@ class Stage:
         if self.C_ten is None or not len(self.C_ten):
             return self.C_ground, self.l_ground
         return np.vstack([self.C_ground, self.C_ten]), np.concatenate([self.l_ground, self.l_ten])
-
-    @property
-    def n_hard(self) -> int:
-        """Number of hard rows (``hard``)."""
-        return len(self.C_ground) + (0 if self.C_ten is None else len(self.C_ten))
-
-
-def append_ground_rows(st: Stage, C: np.ndarray, lo: np.ndarray) -> int:
-    """Append hard ground rows C dq_k >= lo to a stage -> number of rows added."""
-    st.C_ground = np.vstack([st.C_ground, C])
-    st.l_ground = np.concatenate([st.l_ground, lo])
-    return len(lo)
-
-
-def append_coll_rows(st: Stage, C: np.ndarray, lo: np.ndarray, w: float) -> int:
-    """Append collision rows C dq_k >= lo of L1 weight ``w`` to a stage -> number of rows added."""
-    st.C_coll = np.vstack([st.C_coll, C])
-    st.l_coll = np.concatenate([st.l_coll, lo])
-    st.w_coll = np.concatenate([st.w_coll, np.full(len(lo), w)])
-    return len(lo)
 
 
 @dataclass
@@ -142,7 +122,7 @@ def model_decrease(prob: OcpProblem, dq: np.ndarray) -> float:
 
 
 def _pack(stages: list[Stage], delta: float, lam: np.ndarray, c: np.ndarray, hinge_dof) -> tuple:
-    """The arrays of ``_fast.band_qp`` for the stages: ragged rows stacked with offsets, the boxes and hard rows of
+    """The arrays of ``_core.band_qp`` for the stages: ragged rows stacked with offsets, the boxes and hard rows of
     ``reachable``."""
     st, T, nv = stages, len(stages), stages[0].H.shape[0]
     hinge = np.asarray(hinge_dof if any(s.vel_lo is not None for s in st[:-1]) else [], dtype=np.int64)
@@ -172,11 +152,12 @@ def _pack(stages: list[Stage], delta: float, lam: np.ndarray, c: np.ndarray, hin
             cat([s.w_coll for s in st], 0))
 
 
-def solve_step(prob: OcpProblem) -> OcpResult:
-    """The trajectory step QP from a cold start (``_fast.band_qp``, cpp/qp.hpp). A failed solve returns status != 0
-    and a zero step, which the SQP rejects."""
+def solve_step(prob: OcpProblem, threads: int = 1) -> OcpResult:
+    """The trajectory step QP from a cold start (``_core.band_qp``, cpp/qp.hpp) on ``threads`` threads, which do not
+    change the result. A failed solve returns status != 0 and a zero step, which the SQP rejects."""
     t0 = time.perf_counter()
-    dq, status, iters, zl, zu, _, res = _fast.band_qp(*_pack(prob.stages, prob.delta, prob.lam, prob.c, prob.hinge_dof))
+    dq, status, iters, zl, zu, _, res = _core.band_qp(
+        *_pack(prob.stages, prob.delta, prob.lam, prob.c, prob.hinge_dof), threads)
     note, pred, slope = "", 0.0, 0.0
     if status != 0:
         note = f"qp status {status} iters {iters} res stat {res[0]:.2e} ineq {res[1]:.2e} comp {res[2]:.2e}"
@@ -198,7 +179,7 @@ def solve_frame_qp(stage: Stage, delta: float) -> tuple[int, np.ndarray, float]:
     subject to the box and the hard rows C dq >= l (``reachable``). It reads H, g, lb, ub and the hard and collision
     rows of ``stage``."""
     nv = stage.H.shape[0]
-    dq, status, _, zl, zu, zh, _ = _fast.band_qp(*_pack([stage], delta, np.zeros(nv), np.zeros((1, nv)), []))
+    dq, status, _, zl, zu, zh, _ = _core.band_qp(*_pack([stage], delta, np.zeros(nv), np.zeros((1, nv)), []), 1)
     if status != 0:
         return status, np.zeros(nv), 0.0
     net = zl[0] - zu[0]

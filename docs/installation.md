@@ -21,12 +21,15 @@ uv run roto --help
 ```
 
 `uv sync` makes the environment `.venv` in the checkout from `uv.lock`: roto, editable, with the default group `dev`.
-It builds the C++ core `roto._core` with BLASFEO and patched HPIPM in 20 to 40 s. `uv sync --group NAME` adds the
+It builds the C++ core `roto._core` on Eigen and OpenMP in about a minute. `uv sync --group NAME` adds the
 group NAME ([Pinned versions](#pinned-versions)) and removes the packages of other groups. `uv run CMD` runs CMD in
 `.venv`. `uv sync` and `uv run` build the core again after a change under `cpp/` or to `CMakeLists.txt`
-(`[tool.uv] cache-keys` in `pyproject.toml`). The solver is single-threaded; a batch runs one clip per process
-(`roto run`), and each process gets one OpenMP and BLAS thread unless the environment sets another count
-([cli.md](cli.md#drivers)).
+(`[tool.uv] cache-keys` in `pyproject.toml`). The C++ core runs its loops over the frames of a clip on
+`ROTO_THREADS` threads, else `OMP_NUM_THREADS`, else the cores of the process, at most 16; the solution does not
+depend on the count. A batch runs one clip per process (`roto run`), and each process gets one OpenMP and BLAS
+thread unless the environment sets another count ([cli.md](cli.md#drivers)): on a machine with a clip per core, one
+thread per clip gives the most clips per hour. roto sets `OMP_WAIT_POLICY=passive` where the environment does not set
+it, so that idle threads sleep between the loops.
 
 ## SOMA rig
 
@@ -70,31 +73,28 @@ the skin vertices), and so other SOMA BVH outputs.
 | py-soma-x, torch, warp-lang | 0.3.4, 2.15.0, 1.20.0 | `prepare`: `roto prepare` and the tools that build a SOMA rig |
 | scikit-build-core, nanobind | 1.1.2, 2.15.0 | build |
 
-The same input on the same versions and the same CPU type gives the same `qpos`, bit for bit, with one BLAS thread;
-on another CPU the last bits can differ ([C++ core](#c-core)). For identical bits, set
-`OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1`. Another MuJoCo version can build other convex hulls from
+The same input on the same versions and the same CPU type gives the same `qpos`, bit for bit, at any thread count of
+the C++ core and with one BLAS thread (`OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1`); on another CPU the last bits can
+differ ([C++ core](#c-core)). Another MuJoCo version can build other convex hulls from
 the same meshes, and so other solutions.
 
 ## C++ core
 
-The extension module `roto._core` (nanobind) holds the costly parts of the solver: the HPIPM step QPs, the Jacobians,
-the collision distances, the ground rows, the hull distances and the BVH rows. The install builds it with
-scikit-build-core from `CMakeLists.txt` and `cpp/`.
+The extension module `roto._core` (nanobind) holds the numerics of the solver (`Engine`, `cpp/engine.cpp`): the frame
+evaluation with its Jacobians, collision, ground and hull distances, the stages of the step QPs and the QP itself
+(`cpp/qp.hpp`), the trials of the line search, the frame problems of the warm start and the root shift out of the
+ground. Python keeps the control flow of the SQP and of the warm start. The loops over the frames run on OpenMP
+threads, each with its own `mjData`. The install builds the module with scikit-build-core from `CMakeLists.txt` and
+`cpp/`.
 
-The build downloads the BLASFEO 0.1.4.3 and HPIPM 0.1.4 release tarballs from GitHub and checks their SHA-256;
-`ROTO_TARBALLS=DIR` takes `blasfeo-0.1.4.3.tar.gz` and `hpipm-0.1.4.tar.gz` from the absolute path DIR, with the same
-check. BLASFEO builds for the target `X64_INTEL_HASWELL` and HPIPM for `AVX`; the module links both statically and
-the libmujoco of the mujoco package dynamically.
+The build downloads the Eigen 3.4.0 release tarball (headers only) from GitLab and checks its SHA-256;
+`ROTO_TARBALLS=DIR` takes `eigen-3.4.0.tar.gz` from the absolute path DIR, with the same check. The module needs a
+compiler with OpenMP and a CPU with AVX2 and FMA, and links the libmujoco of the mujoco package dynamically.
 
-The patch `cpp/patches/hpipm-structured-rows.patch` changes the interior-point iteration of HPIPM on a trajectory QP
-in two ways: it skips the rows of a stage's constraint matrix that are zero at either end, and in products with a
-stage's dynamics matrix (zeros and ones) it adds only the nonzero terms. Both skip exact zeros only, so the solution
-has the same bits as with stock HPIPM.
-
-The C++ spells every floating-point operation in the order in which numpy 2.5.5 evaluates the same expression
-(`cpp/fp.hpp`) and builds with `-ffp-contract=off`, so each part gives the bits of its numpy expression. These are the
-orders of numpy with OpenBLAS on AMD Zen 4; on another CPU numpy can round in another order, and the outputs can
-differ in the last bits from those on AMD Zen 4.
+The point kernels of `kin`, `ground` and the SOMA reader spell every floating-point operation in the order in which
+numpy 2.5.5 evaluates the same expression (`cpp/fp.hpp`) and build with `-ffp-contract=off`, so each gives the bits
+of its numpy expression. These are the orders of numpy with OpenBLAS on AMD Zen 4; on another CPU numpy can round in
+another order, and the outputs can differ in the last bits from those on AMD Zen 4.
 
 ## Model cache
 

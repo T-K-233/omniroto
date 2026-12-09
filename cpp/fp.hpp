@@ -1,6 +1,6 @@
-// Scalar operation orders of numpy 2.5.5 with OpenBLAS on AMD Zen 4. Every C++ kernel takes its arithmetic from here,
-// so it gives the bits of the numpy expression it implements. The module builds with -ffp-contract=off: a * b + c
-// rounds twice, and an fma is spelled std::fma.
+// Scalar operation orders of numpy 2.5.5 with OpenBLAS on AMD Zen 4. The point kernels of module.cpp and bvh.cpp take
+// their arithmetic from here, so each gives the bits of the numpy expression it implements. These two files build with
+// -ffp-contract=off: a * b + c rounds twice, and an fma is spelled std::fma.
 #pragma once
 
 #include <cmath>

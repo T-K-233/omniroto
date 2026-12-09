@@ -385,7 +385,8 @@ def test_a_frame_beside_the_side_of_a_box_keeps_out_of_it(model):
     bent = q.copy()
     bent[hq[elbow]] -= 0.8
     fp, fr = warm.FrameProblem(solver, 2, True), solver.frame(2, bent, False)
-    # no pair of the bent arm gets a ground row (``Solver.ground_rows``); the straight arm is in the box
+    # no pair of the bent arm gets a ground row (each is GROUND_NEAR or more past ground_margin); the straight arm is
+    # in the box
     assert min(fr.gp.d.min(initial=np.inf), fr.hull_d.min(initial=np.inf)) >= solver.cfg.ground_margin + GROUND_NEAR
     assert fp.merit(bent)[2] == 0.0 and fp.merit(q)[2] > 0.03
     solver.engine.qp_counts()   # (frame QPs solved, failed, their iterations) since the last call

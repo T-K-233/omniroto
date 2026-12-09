@@ -237,6 +237,9 @@ def test_a_fixed_tendon_bounds_the_solution(tmp_path, monkeypatch):
     moved = clipped - qh
     knee, hip = (int(np.flatnonzero(solver.hinge_qpos == a)[0]) for a in adr)
     assert np.allclose(moved[[knee, hip]], -0.025, atol=1e-5) and np.abs(np.delete(moved, [knee, hip])).max() < 1e-5
-    solver.ten_b = solver.ten_b + 100.0   # a tendon range that the joint ranges cannot reach
-    with pytest.raises(RuntimeError):
+    far = tmp_path / "far.xml"   # a tendon range that the joint ranges cannot reach
+    far.write_text(xml.read_text().replace(f'range="-10 {hi!r}"', 'range="-200 -100"'))
+    solver = Solver(dataclasses.replace(problem, model_path=str(far)), SqpConfig())
+    assert np.array_equal(solver.ten_A, -L) and solver.ten_b[0] == 100.0
+    with pytest.raises(RuntimeError, match="no hinge values inside the joint and tendon ranges"):
         solver.clip_hinges(qh)

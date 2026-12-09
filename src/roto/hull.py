@@ -5,7 +5,7 @@ tools/build_hand_hull.py). ``Hull.signed_distance`` runs in C++ (cpp/hull.hpp).
 import numpy as np
 from scipy.spatial import ConvexHull
 
-from . import _fast, threads
+from . import _core, threads
 
 
 class Hull:
@@ -27,7 +27,7 @@ class Hull:
         Inside the hull the distance is the largest plane value. An outside point is measured against the triangles
         (``closest_on_triangles``) that a tree of bounding boxes over them cannot rule out; ties go to the lowest
         index. A point on the surface keeps its face plane's normal."""
-        return _fast.hull_distance(np.ascontiguousarray(x, dtype=np.float64), float(far), *self._faces, threads())
+        return _core.hull_distance(np.ascontiguousarray(x, dtype=np.float64), float(far), *self._faces, threads())
 
 
 def closest_on_triangles(p: np.ndarray, a: np.ndarray, b: np.ndarray, c: np.ndarray) -> np.ndarray:

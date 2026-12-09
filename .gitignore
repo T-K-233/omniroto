@@ -6,4 +6,3 @@ __pycache__/
 /out/
 /_html/
 MUJOCO_LOG.TXT
-src/roto/_fast*.so

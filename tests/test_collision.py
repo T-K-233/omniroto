@@ -44,9 +44,10 @@ def _cos(a, b):
     return float(a @ b) / max(np.linalg.norm(a) * np.linalg.norm(b), 1e-12)
 
 
-def _evaluate(cp, model, data, bj, cutoff=collision.DISTMAX, pairs=None):
-    """``(dist, grad)`` of every pair of ``cp``, or of ``pairs`` in their order, in the pose of ``data``."""
-    return cp.gradients(model, data, bj, cp.query(model, data, cutoff, pairs=pairs), pairs)
+def _evaluate(cp, model, data, cutoff=collision.DISTMAX):
+    """``(dist, grad)`` of every pair of ``cp`` in the pose of ``data``."""
+    rec = cp.query(model, data, cutoff)
+    return rec.dist, rec.grad
 
 
 @pytest.mark.parametrize("ga,gb", list(itertools.product(GEOMS, GEOMS)))
@@ -66,7 +67,7 @@ def test_gradient_sign_for_every_type_pair_and_order(ga, gb):
         v = rng.normal(size=3)
         q[0:3], q[7:10] = 0.0, rng.uniform(0.03, 0.12) * v / np.linalg.norm(v)
         kin.forward(model, data, q)
-        dist, grad = _evaluate(cp, model, data, kin.body_jacobians(model, data))
+        dist, grad = _evaluate(cp, model, data)
         d0 = float(dist[0])
         kind = "apart" if 0.003 < d0 < collision.DISTMAX else "penetrating" if -0.008 < d0 < -0.002 else None
         if kind is None or checked[kind] >= 6:
@@ -90,7 +91,7 @@ def test_one_step_pass_through_is_seen_by_the_margin_cutoff():
     q0 = np.array(model.qpos0)
     q0[7:10] = [0.12, 0.0, 0.0]   # cylinder axis along z, 10 cm past the box face at x = 0.02
     kin.forward(model, data, q0)
-    dist0, _ = _evaluate(cp, model, data, kin.body_jacobians(model, data))
+    dist0, _ = _evaluate(cp, model, data)
     assert dist0[0] > MARGIN + COLL_NEAR
     q1 = q0.copy()
     q1[7] = 0.01                   # one step of 11 cm: the cylinder sits inside the box
@@ -110,7 +111,7 @@ def test_collision_pairs_follow_the_harness_rule(model):
     assert tuple(sorted(("left_knee_Link", "left_hip_roll_Link"))) not in names     # two joints apart
     data = mujoco.MjData(model)
     kin.forward(model, data, model.qpos0)
-    dist, grad = _evaluate(cp, model, data, kin.body_jacobians(model, data))
+    dist, grad = _evaluate(cp, model, data)
     assert dist.shape == (len(cp),) and grad.shape == (len(cp), model.nv)
     assert (dist > 0).all()  # the zero pose is collision free
     assert (grad[dist >= collision.DISTMAX] == 0).all()
@@ -156,7 +157,7 @@ def test_collision_gradient_matches_finite_difference(model):
     for _ in range(6):
         q = conftest.random_pose(model, rng, 0.8)
         kin.forward(model, data, q)
-        dist, grad = _evaluate(cp, model, data, kin.body_jacobians(model, data))
+        dist, grad = _evaluate(cp, model, data)
         for i in np.flatnonzero((dist > 1e-3) & (dist < collision.DISTMAX)):
             fd = _fd_gradient(cp, model, data, q, i)
             # the distance is a minimum over closest features, so the finite difference is one-sided where they change:
@@ -172,18 +173,19 @@ def test_collision_gradient_matches_finite_difference(model):
 
 
 def test_evaluate_on_a_pair_subset_equals_the_full_rows(model):
-    """Distances and gradients of a subset of the pairs, in any order, equal those rows of the full evaluation."""
+    """Distances and gradients of the pairs of a subset of the body pairs, in any order, equal those rows of the full
+    evaluation."""
     cp = collision.CollisionPairs(model)
     data = mujoco.MjData(model)
     rng = np.random.default_rng(5)
     for _ in range(4):
         q = conftest.random_pose(model, rng, 1.2)
         kin.forward(model, data, q)
-        bj = kin.body_jacobians(model, data)
-        dist, grad = _evaluate(cp, model, data, bj, MARGIN)
+        dist, grad = _evaluate(cp, model, data, MARGIN)
         pairs = rng.permutation(len(cp))[:40]
         pairs[1] = pairs[0]
-        d_sub, g_sub = _evaluate(cp, model, data, bj, MARGIN, pairs)
+        sub = collision.CollisionPairs(model, cp.body_pairs[pairs], [cp.geom_pairs[i] for i in pairs])
+        d_sub, g_sub = _evaluate(sub, model, data, MARGIN)
         assert np.array_equal(d_sub, dist[pairs]) and np.array_equal(g_sub, grad[pairs])
 
 

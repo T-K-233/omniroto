@@ -19,8 +19,9 @@ classifiers = [
     "Topic :: Scientific/Engineering",
     "Typing :: Typed",
 ]
-# Exact pins: solutions are bit-for-bit reproducible with these versions on one CPU type. The C++ core (roto._core)
-# spells its arithmetic in the operation orders of this numpy (cpp/fp.hpp) and links the libmujoco of this mujoco-core.
+# Exact pins: solutions are bit-for-bit reproducible with these versions on one CPU type. The point kernels of the C++
+# core (roto._core) spell their arithmetic in the operation orders of this numpy (cpp/fp.hpp), and the core links the
+# libmujoco of this mujoco-core.
 dependencies = [
     "numpy==2.5.5",
     "scipy==1.18.1",

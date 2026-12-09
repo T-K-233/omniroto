@@ -17,18 +17,19 @@ The files of the checkout; [Tools](#tools) describes `tools/`, and [Speed](#spee
 ```
 src/roto/
   __init__.py     the public names, which load roto.retarget on first use: `import roto` imports no submodule
-  kin.py          kinematics: Jacobians, tangent-space integration, the model cache
+  kin.py          kinematics: body-fixed points, tangent-space integration, the model cache
   collision.py    the self-collision pairs (tree_pairs), pair distances and gradients, rest clearances
   ground.py       the static ground of a clip: boxes, and the distance and ground normal of points
   hull.py         the convex hull distance of the collider and hand-hull tools
-  ocp.py          the HPIPM step QPs: the trajectory QP of the SQP and the one-frame QP of the warm start
+  ocp.py          the step QPs from dense stages: the trajectory QP of the SQP and the one-frame QP
   cli.py          the roto command and the drivers of run and run_parc
   retarget/       problem.py (Source, Problem, Robot), clip.py (Clip, build_problem, solve_clip), config.py
                   (SqpConfig), solver.py (the SQP), warm.py (the warm start), contacts.py (the ground contact
                   rule), qa.py (the QA record)
   datasets/       soma.py (with the source floor of BONES-SEED), parc.py: one reader per source, each with load_clip;
                   timing.py, the time rule of every source
-cpp/              the C++ of roto._core, the HPIPM patch and the license texts of the linked code
+cpp/              the C++ of roto._core (engine.cpp the solver's engine, qp.hpp the step QP, hull.hpp the hull
+                  distance) and the license texts of the code it builds in
 tools/            the scripts that build the asset files and the fixture clip of the tests
 scripts/bench.py  the speed bench
 examples/         the quickstarts and one script per source
@@ -68,6 +69,24 @@ iterations (dependency group `prepare`):
 uv sync --group prepare
 uv run python tools/build_fixture_clip.py tests/data
 ```
+
+## Invariants
+
+The C++ core relies on these facts without checking them at run time. Each has a proof and a test that searches for
+a counterexample over random inputs (`tests/test_engine.py`, `tests/test_properties.py`).
+
+| invariant | why it holds | test |
+|---|---|---|
+| The thread count changes no bit of a QP or of a solution. | A frame is evaluated by one thread from its own inputs, with its own `mjData`. Every sum over the frames (merit, residual norms, the dot products of the interior-point step) runs in the order of the frames after the parallel loop, and the step length is a minimum, which has no order. The factor always runs from both ends, also on one thread. | `test_the_step_qp_does_not_depend_on_the_thread_count`, `test_the_solution_does_not_depend_on_the_thread_count` |
+| The factor from both ends is a factor of the same matrix. | The reduced Hessian is symmetric positive definite (every stage Hessian holds `W_DAMP` I). Eliminating the frames of a positive definite matrix in any order leaves a positive definite Schur complement, so every pivot block of the order first .. m - 1, last .. m + 2, m, m + 1 has a Cholesky factor, and the two fronts share no block before the two middle frames. | `test_the_step_qp_is_the_dense_minimiser_at_every_clip_length` |
+| The ground distance changes by at most the motion of the point. | The signed distance to a box is 1-Lipschitz, and so is the least of several. So the samples of a body lie no nearer than the distance of its origin less their radius (the bodies that `FloorSamples` does not measure), a root shift of length s raises no distance by more than s (`restore_ground`), and a geom whose ball lies above the band and above the top of another ball holds neither the lowest point nor a point in the band (`qa._robot_tracks`). | `test_ground_distance_changes_by_at_most_the_motion_of_the_point`, `test_ground_distances_are_exact_near_the_ground_and_for_wanted_pairs` |
+| The largest face-plane value of a point outside a hull is at most its distance. | Each face plane bounds a half-space that holds the hull, and the distance to a set is at least the distance to a set that holds it. So the value that stands in beyond `far` never reports a point nearer than it is. | `test_hull_distance_is_the_least_triangle_distance` |
+| The tree of the hull distance returns the distance of the scan of every triangle. | A node is skipped only when the distance to its bounding box is more than the least triangle distance so far, and the box holds its triangles. | `test_hull_distance_is_the_least_triangle_distance` |
+| The broad phase of the pair distances skips no pair under the cutoff. | The gap of two bounding spheres, and the gap of two boxes along a face normal of either (a projection on a unit axis shortens every distance), are lower bounds of the geom distance. | `test_a_pair_distance_is_the_least_of_its_geom_pairs` |
+
+One property does not hold in general and the code says so: the hard rows of a step QP are made reachable one by
+one (`ocp.reachable`), and several rows together can still exclude every step of the box. The QP then fails with a
+status, and the SQP rejects the step.
 
 ## Lint
 

@@ -114,8 +114,10 @@ slots, not an equality constraint.
 ## Solver
 
 Each SQP step is one optimal-control QP (`ocp.py`) with one stage per frame. The state of stage k is
-[dq_k; dq_k - dq_{k-1}] and its input is dq_{k+1} - dq_k, so the velocity limits are input bounds. HPIPM solves the QP
-from a cold start. A box trust region bounds the step, and a line search on the merit accepts it. The root of each
+[dq_k; dq_k - dq_{k-1}] and its input is dq_{k+1} - dq_k, so the velocity limits are input bounds. A primal-dual
+interior-point method (Mehrotra's predictor-corrector, `cpp/qp.hpp`) solves the QP in the steps dq_k themselves from a
+cold start: their Hessian is block-pentadiagonal in the frames, and its Cholesky factor runs from both ends of the
+clip to the middle, on two threads. A box trust region bounds the step, and a line search on the merit accepts it. The root of each
 frame of a trial pose moves by a short translation that clears the ground ([Ground](#ground)). So every iterate holds
 every hard constraint, and any stop returns a feasible trajectory. A full step that fails on the curvature of its
 collision rows gets one second-order correction.
@@ -124,7 +126,7 @@ Each stage of the QP also holds the step damping 0.5 λ |dq_k|^2, λ = 1e-3 (`W_
 one-frame QP of the warm start. The damping keeps every stage Hessian positive definite, also on a dof that no cost
 term pins down. It is zero at a zero step, so the SQP stops at stationary points of the cost. The merit of the line
 search is the cost. λ is far under the smallest tracking curvature of a stage (about 0.7 on the A3 and the G1), so
-it changes the step of a tracked dof by at most 0.15 %, and far over 1e-8, at which the HPIPM tolerance sets the
+it changes the step of a tracked dof by at most 0.15 %, and far over 1e-8, at which the QP tolerance sets the
 step of a dof that no cost term pins down.
 
 The QP models the second difference of every dof as linear in the steps of three frames, with Jacobians I, -2I and

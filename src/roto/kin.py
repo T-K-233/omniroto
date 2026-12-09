@@ -1,8 +1,8 @@
 """Model and kinematic helpers: MJCF loading, hinge ranges, fixed-tendon rows, velocity limits, mesh geoms, forward
-kinematics, body-fixed points, body, point and normal Jacobians, tangent-space integration.
+kinematics, body-fixed points, tangent-space integration.
 
 dq lives in MuJoCo's tangent space (nv entries, free-joint rotation as the body-frame angular increment), so
-mj_integratePos and mj_differentiatePos round-trip. The Jacobians and point helpers run in C++ (cpp/frame.cpp).
+mj_integratePos and mj_differentiatePos round-trip. The Jacobians are the engine's (cpp/engine.cpp).
 """
 import hashlib
 import os
@@ -10,7 +10,6 @@ import tempfile
 import xml.etree.ElementTree as ET
 from functools import lru_cache
 from pathlib import Path
-from typing import NamedTuple
 
 import mujoco
 import numpy as np
@@ -157,20 +156,6 @@ def velocity_limits(model: mujoco.MjModel) -> np.ndarray:
     return v
 
 
-class BodyJacobians(NamedTuple):
-    """Body-origin Jacobians ``jacp``, ``jacr`` (nbody, 3, nv) and orientations ``xmat`` (nbody, 3, 3) of one pose."""
-
-    jacp: np.ndarray
-    jacr: np.ndarray
-    xmat: np.ndarray
-
-
-def body_jacobians(model: mujoco.MjModel, data: mujoco.MjData) -> BodyJacobians:
-    """mj_jacBody of every body at the pose of ``data``; call after ``forward``."""
-    jacp, jacr = _core.body_jacobians(model._address, data._address)
-    return BodyJacobians(jacp, jacr, data.xmat.reshape(model.nbody, 3, 3).copy())
-
-
 def forward(model: mujoco.MjModel, data: mujoco.MjData, q: np.ndarray) -> None:
     """Pose ``q`` into ``data`` with the kinematics that positions and Jacobians need."""
     data.qpos[:] = q
@@ -188,16 +173,6 @@ def point_positions(xpos: np.ndarray, xmat: np.ndarray, body_ids: np.ndarray,
     """World positions of body-fixed points and their offsets from the body origins, (N, 3) each."""
     r = point_offsets(xmat, body_ids, local_pos)
     return xpos[body_ids] + r, r
-
-
-def point_jacobians(bj: BodyJacobians, body_ids: np.ndarray, r: np.ndarray) -> np.ndarray:
-    """(N, 3, nv): J_p = jacp_b - [r]x jacr_b, r the world offset from the body origin."""
-    return _core.point_jacobians(bj.jacp, bj.jacr, body_ids, r, False)
-
-
-def normal_jacobians(bj: BodyJacobians, body_ids: np.ndarray, n_world: np.ndarray) -> np.ndarray:
-    """(N, 3, nv): J_n = -[n]x jacr_b for a body-fixed unit normal."""
-    return _core.point_jacobians(bj.jacr, bj.jacr, body_ids, n_world, True)
 
 
 def integrate(model: mujoco.MjModel, q: np.ndarray, dq: np.ndarray, alpha: float = 1.0) -> np.ndarray:

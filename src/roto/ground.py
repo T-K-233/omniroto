@@ -3,7 +3,7 @@ finite or a floor, the half-space z <= c (its one finite bound is its top), so e
 tops clears the ground. ``FLOOR`` is the floor plane z = 0, the half-space z <= 0; a PARC terrain is its columns,
 finite boxes (``roto.datasets.parc``). The distance of a point to the ground is the least
 signed distance to the boxes, negative inside one; the rules of the ground are those of docs/formulation.md, Ground.
-``distance`` and ``normal`` run in C++ (``roto._core``, cpp/frame.cpp).
+``distance`` and ``normal`` run in C++ (``roto._core``, cpp/module.cpp).
 """
 import mujoco
 import numpy as np

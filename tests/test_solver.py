@@ -8,11 +8,11 @@ import pytest
 from scipy.spatial import ConvexHull
 
 import conftest
-from roto import _core, collision, ground, kin, ocp
+from roto import collision, ground, kin, ocp
 from roto.datasets.soma import problem_from_bvh
 from roto.retarget import Solver, Source, SqpConfig, load_robot, problem_from_source, solve, warm
 from roto.retarget.config import DELTA_MAX, FTOL, HARD_TOL, RATE_FPS
-from roto.retarget.solver import GROUND_NEAR, W_DAMP, FloorSamples, smooth_rotation_gradient, stationarity
+from roto.retarget.solver import COLL_NEAR, GROUND_NEAR, W_DAMP, FloorSamples, stationarity
 
 CLIP = "crawl"         # roles of conftest.CLIPS (docs/development.md, Tests)
 SHORT_CLIP = "jump"    # 54 frames
@@ -29,11 +29,23 @@ def floor_samples(model):
     return samples_on(model, ground.FLOOR)
 
 
-def posed(model, seed: int, spread: float = 0.5):
-    """(data, xpos, xmat) of a random pose."""
-    data = mujoco.MjData(model)
-    kin.forward(model, data, conftest.random_pose(model, np.random.default_rng(seed), spread, turn=True))
-    return data, data.xpos, data.xmat.reshape(-1, 3, 3)
+def ground_solver(tmp_path, boxes: np.ndarray) -> Solver:
+    """Solver of the first 2 frames of the fixture clip on the ground ``boxes``."""
+    p = conftest.fixture_problem(tmp_path, conftest.robot())
+    return Solver(replace(p, targets=p.targets[:2], normal_targets=p.normal_targets[:2], ground=boxes), SqpConfig())
+
+
+@pytest.fixture(scope="module")
+def floor(tmp_path_factory):
+    """Solver of the first 2 frames of the fixture clip on the floor plane."""
+    return ground_solver(tmp_path_factory.mktemp("floor"), ground.FLOOR)
+
+
+def posed(sv: Solver, seed: int, spread: float = 0.5) -> np.ndarray:
+    """A random pose of the robot of ``sv``: the root turned, every hinge inside its range."""
+    q = conftest.random_pose(sv.model, np.random.default_rng(seed), spread, turn=True)
+    q[sv.hinge_qpos] = np.clip(q[sv.hinge_qpos], sv.hinge_lo, sv.hinge_hi)
+    return q
 
 
 def sample_points(sv: Solver, qt: np.ndarray) -> np.ndarray:
@@ -41,6 +53,23 @@ def sample_points(sv: Solver, qt: np.ndarray) -> np.ndarray:
     kin.forward(sv.model, sv.data, qt)
     fs = sv.floor_samples
     return kin.point_positions(sv.data.xpos, sv.data.xmat.reshape(-1, 3, 3), fs.bid, fs.local)[0]
+
+
+def lowered(sv: Solver, qt: np.ndarray, depth: float = 0.0) -> np.ndarray:
+    """Pose ``qt`` moved along z to put its lowest floor sample ``depth`` under ground_margin above z = 0."""
+    q = qt.copy()
+    q[2] += sv.cfg.ground_margin - depth - sample_points(sv, qt)[:, 2].min()
+    return q
+
+
+def ground_jacobians(sv: Solver, fr) -> np.ndarray:
+    """(n, nv) derivatives of the ground distances of the pairs ``fr.gp`` of the linearised frame ``fr``: for a pair
+    of unit gradient u whose sample lies r from its body origin, u^T jacp_b + (r x u)^T jacr_b."""
+    fs, gp = sv.floor_samples, fr.gp
+    jacp, jacr, xmat = fr.bj
+    b = fs.bid[gp.s]
+    r = kin.point_offsets(xmat, b, fs.local[gp.s])
+    return np.einsum("ni,niv->nv", gp.g, jacp[b]) + np.einsum("ni,niv->nv", np.cross(r, gp.g), jacr[b])
 
 
 def test_floor_samples_bound_the_lowest_visual_vertex(model, floor_samples):
@@ -105,98 +134,112 @@ def test_every_ground_box_has_a_top():
             ground.check([box])
 
 
-def test_ground_rows_on_the_floor_plane_are_the_height_rows(model, floor_samples):
-    """On the floor plane every distance is the sample height z, every gradient +z, every row the z row of the point
-    Jacobian (jacp_z + r_y jacr_x) - r_x jacr_y, and the lift max(0, ground_margin - min z), to the bit."""
-    data, xpos, xmat = posed(model, 0)
-    ids, local = floor_samples.bid, floor_samples.local
-    z = kin.point_positions(xpos, xmat, ids, local)[0][:, 2]
-    gp = floor_samples.heights(xpos, xmat, 10.0)   # every body within reach
-    every = np.arange(len(ids))
-    assert np.array_equal(gp.h, z) and np.array_equal(gp.d, z) and np.array_equal(gp.s, every) and not gp.p.any()
-    assert np.array_equal(gp.g, np.tile([0.0, 0.0, 1.0], (len(ids), 1)))
-    bj = kin.body_jacobians(model, data)
-    r = kin.point_offsets(bj.xmat, ids, local)
-    jp, jr = bj.jacp[ids], bj.jacr[ids]
+def test_ground_rows_on_the_floor_plane_are_the_height_rows(floor):
+    """On the floor plane the distance of every sample within reach is its height z, its gradient +z and its row in
+    the step QP the z row of the point Jacobian (jacp_z + r_y jacr_x) - r_x jacr_y with the bound ground_margin - z;
+    the root shift is the lift max(0, ground_margin - min z). The engine sums in its own order, so these hold to
+    rounding."""
+    sv, fs, margin = floor, floor.floor_samples, floor.cfg.ground_margin
+    q = lowered(sv, posed(sv, 0), 0.01)
+    z = sample_points(sv, q)[:, 2]
+    fr = sv.frame(0, q, True)
+    gp, near = fr.gp, np.flatnonzero(z < margin + GROUND_NEAR)
+    assert len(near) > 20 and np.array_equal(gp.s, near) and not gp.p.any()
+    assert np.allclose(gp.d, z[near], rtol=0.0, atol=1e-12)
+    assert np.array_equal(gp.g, np.tile([0.0, 0.0, 1.0], (len(near), 1)))
+    jacp, jacr, xmat = fr.bj
+    r = kin.point_offsets(xmat, fs.bid, fs.local)
+    jp, jr = jacp[fs.bid], jacr[fs.bid]
     z_rows = (jp[:, 2] + r[:, 1:2] * jr[:, 0]) - r[:, 0:1] * jr[:, 1]
-    assert np.array_equal(floor_samples.jacobians(bj, gp, every), z_rows)
-    for margin in (float(z.min()) - 0.01, float(z.min()) + 0.02):
-        d, conflict = _core.least_norm(gp.g, margin - gp.d)
-        assert np.array_equal(d, [0.0, 0.0, max(0.0, margin - float(z.min()))]) and not len(conflict)
+    assert np.allclose(ground_jacobians(sv, fr), z_rows[near], rtol=0.0, atol=1e-12)
+    stages, _, _ = sv.assemble(np.stack([q, q]), DELTA_MAX)
+    for st, rows in zip(stages, sv.row_ids):
+        s = rows.sample[:, 0]
+        assert len(s) > 20 and not rows.sample[:, 1].any() and len(st.l_ground) == len(s)
+        assert np.allclose(st.C_ground, z_rows[s], rtol=0.0, atol=1e-12)
+        assert np.allclose(st.l_ground, margin - z[s], rtol=0.0, atol=1e-12)
+    high, low = lowered(sv, q, -0.01), lowered(sv, q, 0.02)   # the lowest sample 1 cm over and 2 cm under ground_margin
+    assert np.array_equal(sv.restore_ground(high[None])[0], high)
+    lift = sv.restore_ground(low[None])[0] - low
+    assert not np.delete(lift, 2).any() and abs(lift[2] - 0.02) <= 1e-12
 
 
 @pytest.mark.parametrize("face", ["floor", "side"])
-def test_ground_jacobian_matches_finite_difference(model, face):
-    """The row of a pair is the derivative of its box distance: on the floor plane, on the side face of a box and over
-    an edge."""
-    data, xpos, xmat = posed(model, 3)
-    fs0 = samples_on(model, ground.FLOOR)
-    pts = kin.point_positions(xpos, xmat, fs0.bid, fs0.local)[0]
-    boxes = (ground.FLOOR if face == "floor"
-             else np.array([[-10.0, -10.0, -10.0, pts[:, 0].min() - 0.05, pts[:, 1].mean(), pts[:, 2].mean()]]))
-    fs = samples_on(model, boxes)
-    gp = fs.heights(xpos, xmat, 100.0)
-    pick = np.random.default_rng(0).choice(len(gp.d), 30, replace=False)
-    bj = kin.body_jacobians(model, data)
-    J = fs.jacobians(bj, gp, pick)
-    q = data.qpos.copy()
+def test_ground_jacobian_matches_finite_difference(tmp_path, floor, face):
+    """The row of a pair in the step QP is the derivative of its box distance: on the floor plane, and on the side
+    face, over the edges and over the corner of a box 5 mm past the rearmost sample."""
+    q = posed(floor, 3)
+    if face == "floor":
+        sv, q, boxes = floor, lowered(floor, q), ground.FLOOR
+    else:
+        pts = sample_points(floor, q)
+        back = pts[np.argmin(pts[:, 0])]
+        boxes = np.array([[-10.0, -10.0, -10.0, back[0] - floor.cfg.ground_margin, back[1] + 0.005, back[2] + 0.005]])
+        sv = ground_solver(tmp_path, boxes)
+    stages, _, _ = sv.assemble(np.stack([q, q]), DELTA_MAX)
+    s = sv.row_ids[0].sample[:, 0]
+    assert len(s) >= 20
 
     def dist(qq):
-        kin.forward(model, data, qq)
-        p = kin.point_positions(data.xpos, data.xmat.reshape(-1, 3, 3), fs.bid[gp.s[pick]], fs.local[gp.s[pick]])[0]
+        p = sample_points(sv, qq)[s]
         return conftest.box_distance(p, boxes[0, :3], boxes[0, 3:])[0] if face == "side" else p[:, 2]
 
-    assert np.abs(conftest.central_difference(model, q, dist) - J).max() < 1e-5
+    if face == "side":   # rows over the face (one axis), the edges (two) and the corner (three)
+        normal = conftest.box_distance(sample_points(sv, q)[s], boxes[0, :3], boxes[0, 3:])[1]
+        assert set(np.count_nonzero(normal, axis=1)) == {1, 2, 3}
+    assert np.abs(conftest.central_difference(sv.model, q, dist) - stages[0].C_ground[:len(s)]).max() < 1e-5
 
 
 @pytest.mark.parametrize("face", ["floor", "side"])
-def test_undominated_sample_rows_keep_the_lowest_row_of_every_step_in_the_box(model, face):
-    """Over random steps in the step box, the lowest linearised distance of the kept pairs equals that of all pairs of
-    a body and face: the dropped rows are redundant (on the floor plane and on the +x face of a box)."""
+def test_undominated_sample_rows_keep_the_lowest_row_of_every_step_in_the_box(tmp_path, floor, face):
+    """Over random steps in the step box, the lowest linearised distance of the pairs with a row in the step QP equals
+    that of all pairs within reach of a body and face: the dropped rows are redundant (on the floor plane and on the
+    +x face of a box)."""
     rng = np.random.default_rng(4)
-    data, xpos, xmat = posed(model, 4, 0.3)
-    fs0 = samples_on(model, ground.FLOOR)
-    pts = kin.point_positions(xpos, xmat, fs0.bid, fs0.local)[0]
-    boxes = (ground.FLOOR if face == "floor"
-             else np.array([[-10.0, -10.0, -10.0, pts[:, 0].min() - 0.05, 10.0, 10.0]]))
-    fs = samples_on(model, boxes)
-    gp = fs.heights(xpos, xmat, 100.0)
-    assert np.all(gp.g[:, 2 if face == "floor" else 0] == 1.0)
-    bj = kin.body_jacobians(model, data)
-    idx = np.flatnonzero(gp.d < np.quantile(gp.d, 0.5))
-    jz = fs.jacobians(bj, gp, idx)
-    ids = fs.bid[gp.s[idx]]
+    q, margin = posed(floor, 4, 0.3), floor.cfg.ground_margin
+    if face == "floor":
+        sv, q = floor, lowered(floor, q)
+    else:
+        sv = ground_solver(tmp_path, np.array([[-10.0, -10.0, -10.0, sample_points(floor, q)[:, 0].min() - margin,
+                                                10.0, 10.0]]))
+    fr = sv.frame(0, q, True)
+    gp = fr.gp
+    assert len(gp.d) >= 30 and np.all(gp.g[:, 2 if face == "floor" else 0] == 1.0)
+    jz, ids, every = ground_jacobians(sv, fr), sv.floor_samples.bid[gp.s], np.arange(len(gp.d))
     for delta in (0.3, 0.05, 0.01):
-        lx, ux = np.full(model.nv, -delta), np.full(model.nv, delta)
-        kept = fs.undominated(bj, gp, idx, lx, ux)
-        assert 0 < len(kept) <= len(idx) and np.all(np.isin(kept, idx))
-        sel = np.isin(idx, kept)
-        dq = rng.uniform(lx, ux, size=(2000, model.nv))
-        dq[:8] = np.where(rng.random((8, model.nv)) < 0.5, lx, ux)   # box corners
-        height = gp.d[idx][None, :] + dq @ jz.T                       # (steps, pairs)
+        stages, _, _ = sv.assemble(np.stack([q, q]), delta)
+        st, rows = stages[0], sv.row_ids[0]
+        kept = gp.find(rows.sample, len(sv.ground))
+        assert 0 < len(kept) <= len(every) and np.array_equal(gp.ids(kept), rows.sample)
+        assert np.array_equal(rows.covered, gp.s * len(sv.ground) + gp.p)   # a dropped pair counts as held
+        assert np.allclose(st.C_ground[:len(kept)], jz[kept], rtol=0.0, atol=1e-12)
+        assert np.allclose(st.l_ground[:len(kept)], margin - gp.d[kept], rtol=0.0, atol=1e-12)
+        sel = np.isin(every, kept)
+        lx, ux = ocp.box(st.lb, st.ub, delta)
+        dq = rng.uniform(lx, ux, size=(2000, sv.nv))
+        dq[:8] = np.where(rng.random((8, sv.nv)) < 0.5, lx, ux)   # box corners
+        height = gp.d[None, :] + dq @ jz.T                         # (steps, pairs)
         for b in np.unique(ids):
             on = ids == b
             assert np.allclose(height[:, on].min(axis=1), height[:, on & sel].min(axis=1), atol=1e-12)
         if delta == 0.01:
-            assert len(kept) < 0.5 * len(idx)
+            assert len(kept) < 0.5 * len(every)
 
 
-def test_ground_distances_are_exact_near_the_ground_and_for_wanted_pairs(model, floor_samples):
-    """``FloorSamples.heights`` gives the exact distance of every sample of a body within reach of the ground or with a
-    sample of a wanted pair, and a lower bound for every other sample; a wanted pair is a pair at any distance."""
-    ids, local = floor_samples.bid, floor_samples.local
-    _, xpos, xmat = posed(model, 5)
-    z_true = kin.point_positions(xpos, xmat, ids, local)[0][:, 2]
-    reach, top = float(np.median(z_true)), int(np.argmax(z_true))
-    for want in (None, np.array([[top, 0]])):
-        gp = floor_samples.heights(xpos, xmat, reach, want)
-        assert np.all(gp.h <= z_true + 1e-12)
-        on = np.isin(ids, ids[z_true < reach]) | ((ids == ids[top]) & (want is not None))
-        assert np.allclose(gp.h[on], z_true[on], atol=1e-12)
-        assert np.any(gp.h[~on] < z_true[~on] - 1e-6)
-        k = np.flatnonzero(gp.s == top)
-        assert len(k) == (want is not None)
-    assert np.allclose(gp.d[k], z_true[top], atol=1e-12)
+def test_ground_distances_are_exact_near_the_ground(floor):
+    """``Solver.frame`` gives the exact distance of every sample of a body within reach of the ground (ground_margin +
+    GROUND_NEAR) and a lower bound for every other sample; its pairs are the samples under the reach."""
+    sv, ids = floor, floor.floor_samples.bid
+    q = lowered(sv, posed(sv, 5))
+    z_true = sample_points(sv, q)[:, 2]
+    reach = sv.cfg.ground_margin + GROUND_NEAR
+    gp = sv.frame(0, q, False).gp
+    assert np.all(gp.h <= z_true + 1e-12)
+    on = np.isin(ids, ids[z_true < reach])
+    assert np.allclose(gp.h[on], z_true[on], atol=1e-12)
+    assert np.any(gp.h[~on] < z_true[~on] - 1e-6)
+    assert np.array_equal(gp.s, np.flatnonzero(z_true < reach)) and not gp.p.any()
+    assert np.allclose(gp.d, z_true[gp.s], atol=1e-12)
 
 
 def test_a_step_keeps_every_floor_sample_out_of_its_boxes(tmp_path):
@@ -569,8 +612,8 @@ def test_the_sqp_stops_at_a_stationary_point():
 def test_the_step_qp_holds_the_exact_smoothness_gradient():
     """TURN_CLIP, a pirouette, solved: at the returned q, over the 20 frames around its fastest turn of the root, the
     gradient of the step QP's model of the smoothness (the stage gradients less tracking, and the second differences)
-    equals the central difference of the smoothness 0.5 sum lam c^2 along every dof. The identity model alone misses it
-    on the root rotation by more than 1 %."""
+    equals the central difference of the smoothness 0.5 sum lam c^2 along every dof. The identity model alone (the
+    second differences without the stage gradients) misses it on the root rotation by more than 1 %."""
     sv = Solver(conftest.clip_problem(TURN_CLIP), SqpConfig())
     q, _ = sv.solve()
     m, T, nv = sv.model, sv.T, sv.nv
@@ -594,7 +637,8 @@ def test_the_step_qp_holds_the_exact_smoothness_gradient():
             e[t, j] = eps
             fd[i, j] = (cost(kin.integrate(m, q, e)) - cost(kin.integrate(m, q, -e))) / (2 * eps)
     assert np.abs(model - fd).max() <= 1e-6 * np.abs(fd).max()
-    identity = model[:, 3:6] - smooth_rotation_gradient(q[:, 3:7], c, sv.lam)[frames]
+    flat = replace(prob, stages=[replace(st, g=np.zeros(nv)) for st in smooth])
+    identity = conftest.dense_gradient(flat).reshape(T, nv)[frames, 3:6]
     assert np.abs(identity - fd[:, 3:6]).max() > 1e-2 * np.abs(fd[:, 3:6]).max()
 
 
@@ -611,23 +655,43 @@ def test_stationarity_bounds_the_decrease_predicted_at_the_largest_trust_region(
 
 
 def test_correction_rows_are_exact_at_the_full_step(clip, q_warm):
-    """correction_stages writes every ground and collision row as c(q (+) d) + C (dq - d) >= 0: a zero step returns the
-    assembled bounds, and the shift of a step d is the row's second-order error, so it shrinks four times when d
-    halves (the median row; a row at a distance kink shrinks less)."""
-    q = q_warm
+    """The second-order correction (``Engine.correct``) writes every ground and collision row as
+    c(q (+) d) + C (dq - d) >= 0, with c the row's constraint: its ground distance less ground_margin, or its pair
+    distance (queried up to coll_margin + COLL_NEAR) less its margin. Its stages stay in the engine, so its step QP is
+    compared: after a zero step it is the step QP, and after a step d the QP of the assembled stages with those bounds,
+    which is another step. The shift of a bound is the row's second-order error, so it shrinks four times when d halves
+    (the median row; a row at a distance kink shrinks less)."""
+    q, m, cfg = q_warm, clip.model, clip.cfg
     stages, c, _ = clip.assemble(q, DELTA_MAX)
-    assert all(len(st.l_ground) == len(r.sample) and len(st.l_coll) == len(r.pair)
-               for st, r in zip(stages, clip.row_ids))
-    assert len(np.concatenate([r.sample for r in clip.row_ids])) and len(np.concatenate([r.pair for r in clip.row_ids]))
-    zero = clip.correction_stages(stages, q, np.zeros((len(q), clip.nv)), [])
-    for st, st0 in zip(stages, zero):
+    rows, none = clip.row_ids, np.zeros(0, dtype=np.int64)
+    assert all(len(st.l_ground) == len(r.sample) and len(st.l_coll) == len(r.pair) for st, r in zip(stages, rows))
+    assert len(np.concatenate([r.sample for r in rows])) and len(np.concatenate([r.pair for r in rows]))
+
+    def corrected(dq):   # the stages with every row at its constraint at q (+) dq
+        new = []
+        for st, r, qt, x in zip(stages, rows, kin.integrate(m, q, dq, 1.0), dq):
+            p = sample_points(clip, qt)[r.sample[:, 0]]   # clip.data holds the pose
+            box = np.stack([ground.distance(b[None], p) for b in clip.ground], axis=1)   # (rows, boxes)
+            c_ground = box[np.arange(len(p)), r.sample[:, 1]] - cfg.ground_margin
+            c_coll = clip.coll.distances(m, clip.data, cfg.coll_margin + COLL_NEAR)[r.pair] - clip.margin[r.pair]
+            new.append(replace(st, l_ground=st.C_ground @ x - c_ground, l_coll=st.C_coll @ x - c_coll))
+        return new
+
+    def correction(dq):   # the step QP of the engine's correction of the step dq
+        clip.engine.correct(kin.integrate(m, q, dq, 1.0), dq, none)
+        return clip.step(DELTA_MAX, soc=True)
+
+    for st, st0 in zip(stages, corrected(np.zeros((len(q), clip.nv)))):
         assert np.allclose(st0.l_ground, st.l_ground, atol=1e-9) and np.allclose(st0.l_coll, st.l_coll, atol=1e-9)
-    step = clip.step_qp(stages, c, DELTA_MAX)
-    assert step.status == 0
+    step, zero = clip.step(DELTA_MAX), correction(np.zeros((len(q), clip.nv)))
+    assert step.status == 0 and zero.status == 0 and np.allclose(zero.dq, step.dq, rtol=0.0, atol=1e-9)
     shift = []
     for eps in (1e-2, 5e-3):
-        d = eps * step.dq / np.abs(step.dq).max()
-        new = clip.correction_stages(stages, kin.integrate(clip.model, q, d, 1.0), d, [])
+        dq = eps * step.dq / np.abs(step.dq).max()
+        new = corrected(dq)
+        ref, soc = clip.step_qp(new, c, DELTA_MAX), correction(dq)
+        assert ref.status == 0 and soc.status == 0 and np.allclose(soc.dq, ref.dq, rtol=0.0, atol=1e-9)
+        assert np.abs(soc.dq - step.dq).max() > 1e-7   # the shifted bounds move the step
         shift.append([np.concatenate([a.l_ground - b.l_ground for a, b in zip(new, stages)]),
                       np.concatenate([a.l_coll - b.l_coll for a, b in zip(new, stages)])])
     for big, small in zip(*shift):

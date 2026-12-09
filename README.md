@@ -149,8 +149,10 @@ in flight. A PARC clip adds its terrain. `run` and `run_parc` append one line pe
   The shipped SOMA binding is the output of that port on the T-pose of the SOMA rig of `roto prepare`.
 - [NVIDIA SOMA-X](https://huggingface.co/nvidia/SOMA-X): `roto prepare` builds the SOMA rig with the SOMA layer of
   py-soma-x on the SOMA-X assets; the test rig `tests/data/soma_rig.npz` is SOMA-X at the MHR mean identity.
-- [HPIPM](https://github.com/giaf/hpipm) and [BLASFEO](https://github.com/giaf/blasfeo): HPIPM, on BLASFEO's linear
-  algebra, solves every QP. The C++ core links both and patches HPIPM.
+- [Eigen](https://eigen.tuxfamily.org): the linear algebra of the C++ core, which evaluates the frames and solves
+  every QP with its own interior-point method.
+- [HPIPM](https://github.com/giaf/hpipm): the step QP keeps HPIPM's view of a trajectory QP, one stage per frame
+  factored stage by stage.
 - [OCS2](https://github.com/leggedrobotics/ocs2): as in OCS2's SQP solver, each iteration solves one optimal-control
   QP with one stage per frame.
 - [mjlab](https://github.com/mujocolab/mjlab): the G1 model and meshes (commit 55182f0); the sphere hands
