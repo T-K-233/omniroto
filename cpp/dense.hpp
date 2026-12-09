@@ -129,4 +129,93 @@ inline bool potrf_l(long n, double *A, long lda) {
   return true;
 }
 
+inline double sum4(__m256d v) {   // (v0 + v1) + (v2 + v3)
+  const __m128d lo = _mm256_castpd256_pd128(v), hi = _mm256_extractf128_pd(v, 1);
+  return _mm_cvtsd_f64(_mm_add_sd(_mm_hadd_pd(lo, lo), _mm_hadd_pd(hi, hi)));
+}
+
+// y (m) = A' x (mode 0), y += A' x (mode 1) or y -= A' x (mode -1) for A (n, m) and x (n): the columns of A times
+// x, four columns at a time.
+inline void dots(long n, long m, const double *A, long lda, const double *x, double *y, int mode) {
+  const long n4 = n & ~3L;
+  auto put = [&](double *out, double r) { *out = mode == 0 ? r : mode > 0 ? *out + r : *out - r; };
+  long j = 0;
+  for (; j + 4 <= m; j += 4) {
+    const double *a0 = A + j * lda, *a1 = a0 + lda, *a2 = a1 + lda, *a3 = a2 + lda;
+    __m256d s0 = _mm256_setzero_pd(), s1 = s0, s2 = s0, s3 = s0;
+    for (long i = 0; i < n4; i += 4) {
+      const __m256d xv = _mm256_loadu_pd(x + i);
+      s0 = _mm256_fmadd_pd(_mm256_loadu_pd(a0 + i), xv, s0), s1 = _mm256_fmadd_pd(_mm256_loadu_pd(a1 + i), xv, s1);
+      s2 = _mm256_fmadd_pd(_mm256_loadu_pd(a2 + i), xv, s2), s3 = _mm256_fmadd_pd(_mm256_loadu_pd(a3 + i), xv, s3);
+    }
+    double r[4] = {sum4(s0), sum4(s1), sum4(s2), sum4(s3)};
+    for (long i = n4; i < n; i++)
+      r[0] = std::fma(a0[i], x[i], r[0]), r[1] = std::fma(a1[i], x[i], r[1]), r[2] = std::fma(a2[i], x[i], r[2]),
+      r[3] = std::fma(a3[i], x[i], r[3]);
+    for (int c = 0; c < 4; c++) put(y + j + c, r[c]);
+  }
+  for (; j < m; j++) {
+    const double *a = A + j * lda;
+    __m256d s0 = _mm256_setzero_pd();
+    for (long i = 0; i < n4; i += 4) s0 = _mm256_fmadd_pd(_mm256_loadu_pd(a + i), _mm256_loadu_pd(x + i), s0);
+    double r = sum4(s0);
+    for (long i = n4; i < n; i++) r = std::fma(a[i], x[i], r);
+    put(y + j, r);
+  }
+}
+
+// y (n) += sign A x for A (n, m) and x (m): the columns of A scaled by x, four columns at a time.
+inline void axpys(long n, long m, const double *A, long lda, const double *x, double *y, double sign) {
+  const long n4 = n & ~3L;
+  long j = 0;
+  for (; j + 4 <= m; j += 4) {
+    const double *a0 = A + j * lda, *a1 = a0 + lda, *a2 = a1 + lda, *a3 = a2 + lda;
+    const double c0 = sign * x[j], c1 = sign * x[j + 1], c2 = sign * x[j + 2], c3 = sign * x[j + 3];
+    const __m256d x0 = _mm256_set1_pd(c0), x1 = _mm256_set1_pd(c1), x2 = _mm256_set1_pd(c2), x3 = _mm256_set1_pd(c3);
+    for (long i = 0; i < n4; i += 4) {
+      __m256d v = _mm256_loadu_pd(y + i);
+      v = _mm256_fmadd_pd(_mm256_loadu_pd(a0 + i), x0, v), v = _mm256_fmadd_pd(_mm256_loadu_pd(a1 + i), x1, v);
+      v = _mm256_fmadd_pd(_mm256_loadu_pd(a2 + i), x2, v), v = _mm256_fmadd_pd(_mm256_loadu_pd(a3 + i), x3, v);
+      _mm256_storeu_pd(y + i, v);
+    }
+    for (long i = n4; i < n; i++)
+      y[i] = std::fma(a3[i], c3, std::fma(a2[i], c2, std::fma(a1[i], c1, std::fma(a0[i], c0, y[i]))));
+  }
+  for (; j < m; j++) {
+    const double *a = A + j * lda, c = sign * x[j];
+    const __m256d xv = _mm256_set1_pd(c);
+    for (long i = 0; i < n4; i += 4)
+      _mm256_storeu_pd(y + i, _mm256_fmadd_pd(_mm256_loadu_pd(a + i), xv, _mm256_loadu_pd(y + i)));
+    for (long i = n4; i < n; i++) y[i] = std::fma(a[i], c, y[i]);
+  }
+}
+
+// x (n) <- L^-1 x for the lower triangle of L (n, n); inv: the reciprocals of its diagonal. Four columns at a time.
+inline void trsv_ln(long n, const double *L, long ldl, const double *inv, double *x) {
+  for (long j = 0; j < n; j += 4) {
+    const long w = std::min(4L, n - j);
+    for (long c = 0; c < w; c++) {
+      double v = x[j + c];
+      for (long d = 0; d < c; d++) v -= L[(j + d) * ldl + j + c] * x[j + d];
+      x[j + c] = v * inv[j + c];
+    }
+    if (j + w < n) axpys(n - j - w, w, L + j * ldl + j + w, ldl, x + j, x + j + w, -1.0);
+  }
+}
+
+// x (n) <- L^-T x.
+inline void trsv_lt(long n, const double *L, long ldl, const double *inv, double *x) {
+  for (long end = n; end > 0;) {
+    const long j = std::max(end - 4, 0L), w = end - j;
+    double r[4] = {0.0, 0.0, 0.0, 0.0};
+    if (end < n) dots(n - end, w, L + j * ldl + end, ldl, x + end, r, 0);
+    for (long c = w - 1; c >= 0; c--) {
+      double v = x[j + c] - r[c];
+      for (long d = c + 1; d < w; d++) v -= L[(j + c) * ldl + j + d] * x[j + d];
+      x[j + c] = v * inv[j + c];
+    }
+    end = j;
+  }
+}
+
 }  // namespace roto::dense
