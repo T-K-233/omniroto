@@ -42,7 +42,7 @@ Reader fields of `info` and extra npz fields:
 | `initial`, `final` | the cost terms and violations of the warm start and of the solution |
 | `max_violations` | the largest `ground`, `limit`, `tendon`, `velocity`, `contact` and `collision` violation of the solution |
 | `n_contact_rows`, `n_contact_slot_frames`, `n_floor_samples`, `n_collision_pairs`, `n_hull_pairs` | the size of the problem (`n_hull_pairs`: collider and finite ground box pairs) |
-| `hpipm_builds`, `hpipm_iters_total` | HPIPM workspace builds and interior-point iterations |
+| `qp_iters_total` | Interior-point iterations of the step QPs |
 | `history` | one record per step QP: iteration (`iter`; a QP solved again with the ground rows that its trial crossed keeps it), trust region, QP status and iterations, step, merit, predicted decrease, line search |
 | `config` | the `SqpConfig` of the solve |
 

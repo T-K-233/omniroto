@@ -323,7 +323,6 @@ class Solver:
         # ---- iteration state
         self.row_ids = [None] * self.T  # RowIds of the stages of the last assembly, with the rows added since
         self._frame_dist = [[] for _ in range(self.T)]   # per frame: the last FRAME_KEEP (pose bytes, PoseDistances)
-        self.hp_cache = ocp.HpipmCache()
         self.engine = _fast.Engine(self.engine_settings())
 
     def engine_settings(self) -> dict:
@@ -348,7 +347,17 @@ class Solver:
             gap.append((i([r[0] for r in rows]), i(np.r_[0, np.cumsum(n)]),
                         i(np.concatenate([r[1] for r in rows] or [[]])), *(f(x) for x in per)))
         mesh_L = [] if self.mesh is None else [(i(L.indptr), i(L.indices), f(L.data)) for L in self.mesh.L]
+        from . import warm  # its constants
+        constants = dict(DELTA_MAX=DELTA_MAX, DELTA_MIN=DELTA_MIN, FTOL=FTOL, HARD_TOL=HARD_TOL, STEP_TOL=warm.STEP_TOL,
+                         RAISE_TOL=RAISE_TOL, WARM_VEL=warm.WARM_VEL, HARD_W=warm.HARD_W, ROW_INSET=ocp.ROW_INSET,
+                         CLIP_REACH=CLIP_REACH, SHIFT_TOL=SHIFT_TOL, WARM_ITER=warm.WARM_ITER,
+                         RESTORE_ROUNDS=RESTORE_ROUNDS, LINE_SEARCH_ALPHAS=f(LINE_SEARCH_ALPHAS))
         return dict(
+            constants=constants, hinge_qpos=i(self.hinge_qpos), hinge_dof=i(self.hinge_dof), hinge_lo=f(self.hinge_lo),
+            hinge_hi=f(self.hinge_hi), vmax_frame=f(self.vmax_frame), ten_A=f(self.ten_A, -1, self.nv),
+            ten_Ah=f(self.ten_Ah, -1, len(self.hinge_dof)), ten_b=f(self.ten_b), lam=f(self.lam),
+            w_coll=float(self.cfg.w_coll), coll_margin=float(self.cfg.coll_margin), distmax=collision.DISTMAX,
+            hull_box=i(self.hull_box), robot_geoms=i(self.robot_geoms),
             w_mesh=0.0 if self.mesh is None else float(self.cfg.w_mesh), mesh=mesh_L,
             mesh_sel=i([] if self.mesh is None else self.mesh.sel), gap=gap, prune_tol=hull.PRUNE_TOL,
             calm=[(*(f(a) for a in o.hull._faces), f(o.pos, -1, 3), f(o.rot, -1, 9)) for o in self.calm or ()],
@@ -553,22 +562,7 @@ class Solver:
         ground_margin. The SQP restores every trial and its warm start this way, so every iterate holds every hard
         constraint (a feasible-path SQP; S. J. Wright and M. J. Tenny, SIAM J. Optim. 14(4), 2004): the other hard
         constraints are linear in the hinges and free of the root position."""
-        q = np.array(q, dtype=float)
-        for t in range(len(q)):
-            kin.forward(self.model, self.data, q[t])
-            G, b, lift, clear = self.shift_rows(np.zeros(3))
-            if clear:
-                continue
-            starts = [(G, b, lift), (np.tile((0.0, 0.0, 1.0), (len(lift), 1)), lift.copy(), lift.copy())]
-            if np.array_equal(starts[1][0], G) and np.array_equal(starts[1][1], b):
-                starts.pop()
-            shifts = [d for d in map(self.descend, starts) if d is not None]
-            if not shifts:
-                raise RuntimeError(f"no root translation clears the ground at frame {t}")
-            best = min(shifts, key=np.linalg.norm)
-            if best.any():
-                q[t, :3] += best
-        return q
+        return self.engine.restore(np.ascontiguousarray(q, dtype=np.float64))
 
     def descend(self, rows: tuple[np.ndarray, np.ndarray, np.ndarray]) -> np.ndarray | None:
         """Root shift of ``restore_ground`` from the rows (G, b, lift) of the pose in ``self.data``, which is in the
@@ -660,9 +654,9 @@ class Solver:
         st = ocp.Stage(H=np.eye(nh), g=qc - qh, lb=self.hinge_lo - qc, ub=self.hinge_hi - qc,
                        C_ground=np.zeros((0, nh)), l_ground=np.zeros(0), C_coll=np.zeros((0, nh)), l_coll=np.zeros(0),
                        w_coll=np.zeros(0), C_ten=C[:, self.hinge_dof], l_ten=lo)
-        status, dx, _ = ocp.solve_frame_qp(st, CLIP_REACH, ocp.DenseCache())
+        status, dx, _ = ocp.solve_frame_qp(st, CLIP_REACH)
         if status != 0 or self.tendon_violation(qc + dx).max() > HARD_TOL:
-            raise RuntimeError(f"no hinge values inside the joint and tendon ranges (HPIPM status {status})")
+            raise RuntimeError(f"no hinge values inside the joint and tendon ranges (QP status {status})")
         return qc + dx
 
     def velocity_violation(self, dqh: np.ndarray) -> np.ndarray:
@@ -809,7 +803,7 @@ class Solver:
     def step_qp(self, stages: list[ocp.Stage], c: np.ndarray, delta: float) -> ocp.OcpResult:
         """Solution of the step QP of ``stages`` with the second differences ``c`` at the trust region ``delta``."""
         prob = ocp.OcpProblem(stages=stages, c=c, lam=self.lam, hinge_dof=self.hinge_dof, delta=delta)
-        return ocp.solve_step(prob, self.hp_cache)
+        return ocp.solve_step(prob)
 
     def _trial(self, q: np.ndarray, dq: np.ndarray, alpha: float) -> Trial:
         """Merit test of the step ``alpha dq`` from ``q``, restored clear of the ground. A trial with a frame of
@@ -965,8 +959,7 @@ class Solver:
             n_collision_pairs=len(self.coll), n_hull_pairs=len(self.hull_box),
             n_objects=len(self.objects),
             n_gap_rows=0 if self.gap is None else sum(len(r[1]) for rows in self.gap for r in rows),
-            hpipm_builds=self.hp_cache.n_build,
-            hpipm_iters_total=int(sum(h["qp_iters"] + h["soc_qp_iters"] for h in history)),
+            qp_iters_total=int(sum(h["qp_iters"] + h["soc_qp_iters"] for h in history)),
             history=history, config=asdict(cfg),
         )
         return q, info

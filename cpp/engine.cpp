@@ -4,6 +4,8 @@
 #include <array>
 #include <cmath>
 #include <numeric>
+#include <stdexcept>
+#include <string>
 #include <tuple>
 #include <vector>
 
@@ -13,6 +15,8 @@
 
 #include "bind.hpp"
 #include "hull.hpp"
+#include "least_norm.hpp"
+#include "qp.hpp"
 
 namespace {
 
@@ -196,6 +200,20 @@ struct PairSet {
     if (!j.empty()) run(m, d, cutoff, j, out);
   }
 
+  // The distances of the pairs only, at any distance, into out.
+  void query_pairs(const mjModel *m, mjData *d, const VecI &pairs, PoseDist &out) const {
+    const long P = long(size());
+    out.cutoff = INFINITY;
+    out.dist.setConstant(P, INFINITY), out.lower.setConstant(P, INFINITY);
+    out.p1.setZero(P, 3), out.p2.setZero(P, 3);
+    VecI j, sorted = pairs;
+    std::sort(sorted.begin(), sorted.end());
+    sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+    for (int64_t i : sorted)
+      for (int64_t k = 0; k < count[size_t(i)]; k++) j.push_back(start[size_t(i)] + k);
+    if (!j.empty()) run(m, d, INFINITY, j, out);
+  }
+
   // d dist / dq of pair i of the query rec: u' (J_p2 - J_p1), zero at the cap -> out (nv).
   void gradient(const mjData *d, const double *jacp, const double *jacr, long nv, const PoseDist &rec, long i,
                 double *out, double *tmp) const {
@@ -227,9 +245,20 @@ struct Frame {
   VectorXd g;
 };
 
+struct Kept {   // a collision query of the pose q
+  VectorXd q;
+  PoseDist rec;
+};
+
 struct Ctx {
   mjData *d = nullptr;
   Frame f;
+  roto::BandQp qp;
+  std::vector<roto::QpStage> qs;
+  roto::QpOut out;
+  VectorXd v, vsum;
+  long n_qp = 0, n_fail = 0, qp_iters = 0;
+  std::array<Kept, 2> scratch;
   std::vector<double> tmp, planes;
   Mat3 E, gap_n;                   // mesh residuals; per gap slot its row direction
   std::vector<double> gap_g, gap_c;   // per gap row its Huber gradient and curvature
@@ -290,8 +319,20 @@ class Engine {
     prune_tol_ = nb::cast<double>(s["prune_tol"]);
     const int n = std::max(1, std::min(omp_get_max_threads(), nb::cast<int>(s["threads"])));
     ctx_.resize(size_t(n));
-    for (Ctx &c : ctx_) c.d = mj_makeData(m_), c.tmp.resize(size_t(nv_));
+    for (Ctx &c : ctx_) c.d = mj_makeData(m_), c.tmp.resize(size_t(2 * nv_));   // a row and its scratch
     cache_.assign(size_t(T_), {});
+    hinge_q_ = vec<int64_t>(s["hinge_qpos"]), hinge_d_ = vec<int64_t>(s["hinge_dof"]);
+    hinge_lo_ = dvec(s["hinge_lo"]), hinge_hi_ = dvec(s["hinge_hi"]), vmax_ = dvec(s["vmax_frame"]);
+    ten_b_ = dvec(s["ten_b"]), lam_ = dvec(s["lam"]);
+    ten_A_ = mat(s["ten_A"], nv_), ten_Ah_ = mat(s["ten_Ah"], long(hinge_q_.size()));
+    w_coll_ = nb::cast<double>(s["w_coll"]), coll_margin_ = nb::cast<double>(s["coll_margin"]);
+    distmax_ = nb::cast<double>(s["distmax"]);
+    hull_box_ = vec<int64_t>(s["hull_box"]), robot_geom_ = vec<int64_t>(s["robot_geoms"]);
+    nb::dict k = nb::cast<nb::dict>(s["constants"]);
+    auto num = [&](const char *name) { return nb::cast<double>(k[name]); };
+    k_ = {num("DELTA_MAX"), num("DELTA_MIN"), num("FTOL"), num("HARD_TOL"), num("STEP_TOL"), num("RAISE_TOL"),
+          num("WARM_VEL"), num("HARD_W"), num("ROW_INSET"), num("CLIP_REACH"), num("SHIFT_TOL"),
+          int(num("WARM_ITER")), int(num("RESTORE_ROUNDS")), vec<double>(k["LINE_SEARCH_ALPHAS"])};
   }
   ~Engine() {
     for (Ctx &c : ctx_) mj_deleteData(c.d);
@@ -301,7 +342,7 @@ class Engine {
   // Solver.frame of pose q (nq) at frame t for Python: its arrays as a tuple.
   nb::tuple frame(int t, roto::In<-1> q, bool with_jac, double cutoff) {
     Ctx &c = ctx_[0];
-    eval(c, t, q.data(), with_jac, cutoff);
+    eval(c, t, q.data(), with_jac, cutoff, cache_[size_t(t)]);
     const Frame &f = c.f;
     const size_t K = size_t(K_), nv = size_t(nv_), nb_ = size_t(m_->nbody), n = f.gs.size(), P = coll_.size();
     nb::list out;
@@ -346,7 +387,7 @@ class Engine {
 #pragma omp parallel for schedule(dynamic, 4) num_threads(int(ctx_.size()))
       for (long t = 0; t < T; t++) {
         Ctx &c = ctx_[size_t(omp_get_thread_num())];
-        eval(c, int(t), q.data() + t * nq, with_jac, cutoff);
+        eval(c, int(t), q.data() + t * nq, with_jac, cutoff, cache_[size_t(t)]);
         const Frame &f = c.f;
         Out &x = o[size_t(t)];
         x.point = f.point, x.normal = f.normal, x.mesh = f.mesh, x.gap = f.gap;
@@ -502,7 +543,698 @@ class Engine {
     return out;
   }
 
+  // ------------------------------------------------------------------------------------------- the frame problem
+  // FrameProblem.solve from q0 (nq) -> (q, steps, largest hard violation, collision violation). sides: (step, q1,
+  // q2 or None) per fixed side; lo, hi: the joint ranges of the hinges.
+  nb::tuple frame_solve(int t, bool collide, nb::list sides, double w_vel, roto::In<-1> q0, int max_iter,
+                        roto::In<-1> lo, roto::In<-1> hi) {
+    Ctx &c = ctx_[0];
+    Prob P = prob(c, t, collide, w_vel, sides, lo.data(), hi.data());
+    VectorXd q = Map<const VectorXd>(q0.data(), m_->nq);
+    int it = 0;
+    const Merit M = solve(c, P, q, max_iter, it);
+    return nb::make_tuple(arr(q.data(), {size_t(q.size())}), it, M.hard_max, M.coll);
+  }
+
+  // FrameProblem.merit of q, with the proximal term if prox -> (cost, hard violation, its largest entry, collision
+  // violation, ground violation).
+  nb::tuple frame_merit(int t, bool collide, nb::list sides, double w_vel, roto::In<-1> q, bool prox,
+                        roto::In<-1> lo, roto::In<-1> hi) {
+    Ctx &c = ctx_[0];
+    Prob P = prob(c, t, collide, w_vel, sides, lo.data(), hi.data());
+    const Merit M = merit(c, P, q.data(), prox);
+    return nb::make_tuple(M.cost, M.hard, M.hard_max, M.coll, M.ground);
+  }
+
+  // FrameProblem.start: the start pose of a frame of a pass.
+  roto::Out frame_start(int t, nb::list sides, double w_vel, roto::In<-1> lo, roto::In<-1> hi) {
+    Ctx &c = ctx_[0];
+    Prob P = prob(c, t, true, w_vel, sides, lo.data(), hi.data());
+    const VectorXd q = start(c, P);
+    return arr(q.data(), {size_t(q.size())});
+  }
+
+  // warm.sequential_pass for every job (step, lo, hi, q (T, nq), steps (T), hard (T), coll (T), n_head), at once: the
+  // frames after the first n_head (at least one) of each pass -> per job (q, steps, hard, coll).
+  nb::list sequential(nb::list jobs) {
+    struct Job {
+      int step, n_head;
+      std::vector<double> lo, hi, q, hard, coll;
+      VecI iters;
+    };
+    std::vector<Job> js;
+    for (nb::handle h : jobs) {
+      nb::tuple j = nb::cast<nb::tuple>(h);
+      js.push_back({nb::cast<int>(j[0]), nb::cast<int>(j[7]), vec<double>(j[1]), vec<double>(j[2]), vec<double>(j[3]),
+                    vec<double>(j[5]), vec<double>(j[6]), vec<int64_t>(j[4])});
+    }
+    const long T = T_, nq = m_->nq;
+    while (wcache_.size() < js.size()) wcache_.emplace_back(size_t(T_));
+    std::string error;
+    {
+      nb::gil_scoped_release release;
+#pragma omp parallel for schedule(static, 1) num_threads(int(std::min(js.size(), ctx_.size())))
+      for (size_t k = 0; k < js.size(); k++) try {
+          Job &j = js[k];
+          Ctx &c = ctx_[size_t(omp_get_thread_num())];
+          for (long i = std::max(j.n_head, 1); i < T; i++) {
+            const long t = j.step == 1 ? i : T - 1 - i;
+            Prob P{int(t), w_coll_, k_.warm_vel, {}, j.lo.data(), j.hi.data(), &wcache_[k][size_t(t)]};
+            P.sides.push_back(side(c, int(t), j.step, j.q.data() + (t - j.step) * nq,
+                                   i > 1 ? j.q.data() + (t - 2 * j.step) * nq : nullptr));
+            VectorXd q = start(c, P);
+            int it = 0;
+            const Merit M = solve(c, P, q, k_.warm_iter, it);
+            std::copy_n(q.data(), nq, j.q.data() + t * nq);
+            j.iters[size_t(t)] = it, j.hard[size_t(t)] = M.hard_max, j.coll[size_t(t)] = M.coll;
+          }
+        } catch (const std::exception &e) {
+#pragma omp critical
+          error = e.what();
+        }
+    }
+    if (!error.empty()) throw std::runtime_error(error);
+    nb::list out;
+    for (Job &j : js)
+      out.append(nb::make_tuple(arr(j.q.data(), {size_t(T), size_t(nq)}), to_array(j.iters, {size_t(T)}),
+                                to_array(j.hard, {size_t(T)}), to_array(j.coll, {size_t(T)})));
+    return out;
+  }
+
+  // The terms of warm.pick_passes of the passes cand (K, T, nq) -> (frame (T, K): FrameProblem.pick_merit without
+  // sides; pair (T - 1, K, K): the contact cost of interval t between pass i at t and pass j at t + 1).
+  nb::tuple pick_terms(roto::In<-1, -1, -1> cand, roto::In<-1> lo, roto::In<-1> hi) {
+    const long K = long(cand.shape(0)), T = long(cand.shape(1)), nq = m_->nq;
+    roto::Out frame = new_array({size_t(T), size_t(K)}),
+              pair = new_array({size_t(std::max(T - 1, 0L)), size_t(K), size_t(K)});
+    std::vector<Mat3> p(size_t(K * T));
+    {
+      nb::gil_scoped_release release;
+#pragma omp parallel for schedule(dynamic, 4) num_threads(int(ctx_.size()))
+      for (long t = 0; t < T; t++) {
+        Ctx &c = ctx_[size_t(omp_get_thread_num())];
+        for (long k = 0; k < K; k++) {
+          c.scratch = {};
+          Prob P{int(t), w_coll_, 0.0, {}, lo.data(), hi.data(), &c.scratch};
+          const Merit M = merit(c, P, cand.data() + (k * T + t) * nq, false);
+          frame.data()[t * K + k] = M.cost + k_.hard_w * M.hard * (M.hard_max > k_.hard_tol);
+          p[size_t(k * T + t)] = c.f.p;
+        }
+      }
+#pragma omp parallel for schedule(dynamic, 4) num_threads(int(ctx_.size()))
+      for (long t = 0; t < T - 1; t++)
+        for (long i = 0; i < K; i++)
+          for (long j = 0; j < K; j++)
+            pair.data()[(t * K + i) * K + j] = contact(t, p[size_t(i * T + t)], p[size_t(j * T + t + 1)], nullptr,
+                                                       nullptr);
+    }
+    return nb::make_tuple(frame, pair);
+  }
+
+  // Solver.restore_ground of the poses q (F, nq), on every core.
+  roto::Out restore(roto::In<-1, -1> q) {
+    const long F = long(q.shape(0)), nq = m_->nq;
+    roto::Out out = arr(q.data(), {size_t(F), size_t(nq)});
+    std::string error;
+    {
+      nb::gil_scoped_release release;
+#pragma omp parallel for schedule(dynamic, 4) num_threads(int(ctx_.size()))
+      for (long t = 0; t < F; t++) try {
+          restore_ground(ctx_[size_t(omp_get_thread_num())], out.data() + t * nq);
+        } catch (const std::exception &e) {
+#pragma omp critical
+          error = std::string(e.what()) + " at frame " + std::to_string(t);
+        }
+    }
+    if (!error.empty()) throw std::runtime_error(error);
+    return out;
+  }
+
+  // (frame QPs solved, failed, their iterations) since the last call.
+  nb::tuple qp_counts() {
+    long n = 0, fail = 0, iters = 0;
+    for (Ctx &c : ctx_) n += c.n_qp, fail += c.n_fail, iters += c.qp_iters, c.n_qp = c.n_fail = c.qp_iters = 0;
+    return nb::make_tuple(n, fail, iters);
+  }
+
  private:
+  // One frame of a step QP before its trust region. Ground rows: Cs of (sample, box) pairs, Ch of hull pairs and of
+  // trial rows; collision rows Cc; ten: the tendon rows (lten their bounds), or null.
+  struct Stage {
+    MatrixXd H;
+    VectorXd g, lb, ub, lten;
+    RowMat Cs, Ch, Cc;
+    std::vector<double> ls, lh, lc, wc;
+    VecI sample, hull, covered, pair;   // (sample, box) per row of Cs; the hull pairs with a row; the keys
+                                        // sample * boxes + box with a row, ascending; the pair per row of Cc
+    const RowMat *ten = nullptr;
+  };
+  // Fixed frames on one side of frame t (warm.Side): q1 the neighbour s = t - step, v2 = q1 (-) q_{s - step}; i: the
+  // contact interval i -> i + 1 between s and t; p1: the slot positions of q1.
+  struct Side {
+    int step = 1;
+    long i = 0;
+    bool has2 = false;
+    VectorXd q1, v2;
+    Mat3 p1;
+  };
+  struct Prob {   // warm.FrameProblem
+    int t;
+    double w_coll, w_vel;
+    std::vector<Side> sides;
+    const double *lo, *hi;
+    std::array<Kept, 2> *kept;
+  };
+  struct Merit {
+    double cost = 0, hard = 0, hard_max = 0, coll = 0, ground = 0;
+  };
+
+  static void push_row(RowMat &C, std::vector<double> &l, const double *row, double lo, long nv) {
+    C.conservativeResize(C.rows() + 1, nv);
+    std::copy_n(row, nv, C.row(C.rows() - 1).data());
+    l.push_back(lo);
+  }
+
+  Side side(Ctx &c, int t, int step, const double *q1, const double *q2) const {
+    Side s;
+    s.step = step, s.i = (step == 1 ? t : t + 1) - 1;
+    s.q1 = Map<const VectorXd>(q1, m_->nq);
+    if (q2) {
+      s.has2 = true, s.v2.resize(nv_);
+      mj_differentiatePos(m_, s.v2.data(), 1.0, q2, q1);
+    }
+    if (con_w_[size_t(s.i)].size()) {
+      std::copy_n(q1, m_->nq, c.d->qpos);
+      mj_kinematics(m_, c.d);
+      slots(c.d, s.p1, c.f.r, c.f.n);
+    }
+    return s;
+  }
+
+  Prob prob(Ctx &c, int t, bool collide, double w_vel, nb::list sides, const double *lo, const double *hi) {
+    while (wcache_.empty()) wcache_.emplace_back(size_t(T_));
+    Prob P{t, collide ? w_coll_ : 0.0, w_vel, {}, lo, hi, &wcache_[0][size_t(t)]};
+    for (nb::handle h : sides) {
+      nb::tuple s = nb::cast<nb::tuple>(h);
+      const std::vector<double> q1 = vec<double>(s[1]), q2 = s[2].is_none() ? std::vector<double>() : vec<double>(s[2]);
+      P.sides.push_back(side(c, t, nb::cast<int>(s[0]), q1.data(), q2.empty() ? nullptr : q2.data()));
+    }
+    return P;
+  }
+
+  // The contact rows of interval i at the slot positions p of frame i and pn of frame i + 1 -> their Huber cost; hg,
+  // hc (rows): their gradients and curvatures, or null.
+  double contact(long i, const Mat3 &p, const Mat3 &pn, double *hg, double *hc) const {
+    const VecI &ks = con_slots_[size_t(i)];
+    double cost = 0.0, g, cu;
+    for (size_t k = 0; k < ks.size(); k++)
+      for (int e = 0; e < 2; e++) {
+        const long row = 2 * long(k) + e;
+        const double r = con_disp_[size_t(i)][row] - (con_tan_next_[size_t(i)].row(row).dot(pn.row(ks[k]))
+                                                      - con_tan_[size_t(i)].row(row).dot(p.row(ks[k])));
+        cost += huber(r, con_w_[size_t(i)][row], con_delta_, g, cu);
+        if (hg) hg[row] = g, hc[row] = cu;
+      }
+    return cost;
+  }
+
+  // FrameProblem.merit of pose q; c.f holds its frame.
+  Merit merit(Ctx &c, const Prob &P, const double *q, bool prox) {
+    eval(c, P.t, q, false, coll_margin_, *P.kept);
+    const Frame &f = c.f;
+    Merit M;
+    double cost = f.point + f.normal + f.mesh + f.gap;
+    auto hard = [&](double e) {
+      if (e > 0.0) M.hard += e, M.hard_max = std::max(M.hard_max, e);
+    };
+    VectorXd &v = c.v, &sum = c.vsum;
+    v.resize(nv_), sum.setZero(nv_);
+    const size_t nh = hinge_q_.size();
+    for (const Side &s : P.sides) {
+      mj_differentiatePos(m_, v.data(), 1.0, s.q1.data(), q);
+      if (prox && P.w_vel > 0.0) {
+        double a = 0.0;
+        for (int64_t j : hinge_d_) a += v[j] * v[j];
+        cost += 0.5 * P.w_vel * a;
+      }
+      if (s.has2) cost += 0.5 * lam_.dot((v - s.v2).cwiseAbs2());
+      if (con_w_[size_t(s.i)].size()) cost += s.step == 1 ? contact(s.i, s.p1, f.p, nullptr, nullptr)
+                                                          : contact(s.i, f.p, s.p1, nullptr, nullptr);
+      sum += v;
+      for (size_t h = 0; h < nh; h++) hard(std::fabs(q[hinge_q_[h]] - s.q1[hinge_q_[h]]) - vmax_[long(h)]);
+    }
+    if (P.sides.size() == 2) cost += 0.5 * lam_.dot(sum.cwiseAbs2());
+    for (long i = 0; i < f.h.size(); i++) M.ground += std::max(ground_margin_ - f.h[i], 0.0), hard(ground_margin_ - f.h[i]);
+    for (long i = 0; i < f.hull.dist.size(); i++)
+      M.ground += std::max(ground_margin_ - f.hull.dist[i], 0.0), hard(ground_margin_ - f.hull.dist[i]);
+    for (size_t h = 0; h < nh; h++) hard(std::max(P.lo[h] - q[hinge_q_[h]], q[hinge_q_[h]] - P.hi[h]));
+    for (long r = 0; r < ten_b_.size(); r++) {
+      double a = ten_b_[r];
+      for (size_t h = 0; h < nh; h++) a -= ten_Ah_(r, long(h)) * q[hinge_q_[h]];
+      hard(a);
+    }
+    M.coll = (margin_ - f.coll.dist).cwiseMax(0.0).sum();
+    M.cost = cost + P.w_coll * M.coll;
+    return M;
+  }
+
+  // ocp.box: [-delta, delta] intersected with [lb, ub].
+  static void box(const VectorXd &lb, const VectorXd &ub, double delta, VectorXd &lx, VectorXd &ux) {
+    lx.resize(lb.size()), ux.resize(lb.size());
+    for (long j = 0; j < lb.size(); j++) {
+      double lo = std::max(lb[j], -delta), hi = std::min(ub[j], delta);
+      const bool bad = lo > hi;
+      if (bad && lb[j] > 0.0) hi = lo;
+      if (bad && ub[j] < 0.0) lo = hi;
+      lx[j] = lo, ux[j] = hi;
+    }
+  }
+
+  // The QP stage of st at the trust region delta: its box and its hard rows within reach of the box (ocp.reachable).
+  void to_qp(const Stage &st, double delta, roto::QpStage &o) const {
+    const long n = st.g.size(), ns = st.Cs.rows(), nh = st.Ch.rows(), nt = st.ten ? st.ten->rows() : 0;
+    o.H = st.H, o.g = st.g;
+    box(st.lb, st.ub, delta, o.lx, o.ux);
+    o.hard.resize(ns + nh + nt, n), o.lhard.resize(ns + nh + nt);
+    if (ns) o.hard.topRows(ns) = st.Cs, o.lhard.head(ns) = Map<const VectorXd>(st.ls.data(), ns);
+    if (nh) o.hard.middleRows(ns, nh) = st.Ch, o.lhard.segment(ns, nh) = Map<const VectorXd>(st.lh.data(), nh);
+    if (nt) o.hard.bottomRows(nt) = *st.ten, o.lhard.tail(nt) = st.lten;
+    for (long i = 0; i < o.hard.rows(); i++) {
+      double rmax = 0.0, rmin = 0.0;
+      for (long j = 0; j < n; j++) {
+        const double a = o.hard(i, j) * o.lx[j], b = o.hard(i, j) * o.ux[j];
+        rmax += std::max(a, b), rmin += std::min(a, b);
+      }
+      if (o.lhard[i] > rmax) o.lhard[i] = rmax - k_.row_inset * (rmax - rmin);
+    }
+    o.soft = st.Cc;
+    o.lsoft = Map<const VectorXd>(st.lc.data(), long(st.lc.size()));
+    o.wsoft = Map<const VectorXd>(st.wc.data(), long(st.wc.size()));
+  }
+
+  // ocp.solve_frame_qp -> status; dq and lam, the largest multiplier of a hard row or of a box side that bounds the
+  // frame problem.
+  int frame_qp(Ctx &c, const Stage &st, double delta, VectorXd &dq, double &lam) {
+    c.qs.resize(1);
+    to_qp(st, delta, c.qs[0]);
+    c.qp.solve(c.qs, nullptr, nullptr, VecI(), roto::QpArgs(), c.out);
+    c.n_qp++, c.qp_iters += c.out.iters, c.n_fail += c.out.status != 0;
+    lam = 0.0;
+    if (c.out.status != 0) return c.out.status;
+    dq = c.out.x;
+    for (long j = 0; j < dq.size(); j++) {
+      const double net = c.out.zl[j] - c.out.zu[j];
+      if (st.lb[j] > -delta) lam = std::max(lam, net);
+      if (st.ub[j] < delta) lam = std::max(lam, -net);
+    }
+    if (c.out.zhard.size()) lam = std::max(lam, c.out.zhard.maxCoeff());
+    return 0;
+  }
+
+  void slot_row(const Frame &f, long k, const Vector3d &u, double *out) const {
+    const int64_t b = slot_bid_[size_t(k)];
+    point_row(f.jacp.data() + b * 3 * nv_, f.jacr.data() + b * 3 * nv_, nv_, f.r.row(k).transpose(), u, out);
+  }
+
+  // Solver.ground_rows of the linearised frame c.f over the step box [lx, ux] into st.
+  void ground_rows(Ctx &c, const double *lx, const double *ux, Stage &st) const {
+    const Frame &f = c.f;
+    const long nv = nv_, P = boxes_.rows();
+    const VecI idx = undominated(c, f, lx, ux), hn = hull_near(f);
+    st.Cs.resize(long(idx.size()), nv), st.ls.resize(idx.size()), st.sample.clear();
+    for (size_t i = 0; i < idx.size(); i++) {
+      const int64_t s = f.gs[size_t(idx[i])], b = fs_bid_[size_t(s)];
+      const Vector3d r = Map<const Eigen::Matrix<double, 3, 3, Eigen::RowMajor>>(c.d->xmat + 9 * b)
+                         * fs_local_.row(s).transpose();
+      point_row(f.jacp.data() + b * 3 * nv, f.jacr.data() + b * 3 * nv, nv, r,
+                Map<const Vector3d>(f.gg.data() + 3 * idx[i]), st.Cs.row(long(i)).data());
+      st.ls[i] = ground_margin_ - f.gd[size_t(idx[i])];
+      st.sample.push_back(s), st.sample.push_back(f.gp[size_t(idx[i])]);
+    }
+    st.Ch.resize(long(hn.size()), nv), st.lh.resize(hn.size());
+    for (size_t i = 0; i < hn.size(); i++) {
+      hull_.gradient(c.d, f.jacp.data(), f.jacr.data(), nv, f.hull, hn[i], st.Ch.row(long(i)).data(), c.tmp.data());
+      st.lh[i] = ground_margin_ - f.hull.dist[hn[i]];
+    }
+    st.hull = hn;
+    st.covered.resize(f.gs.size());
+    for (size_t i = 0; i < f.gs.size(); i++) st.covered[i] = f.gs[i] * P + f.gp[i];
+  }
+
+  // FrameProblem.stage: the linearised frame problem at q.
+  void stage(Ctx &c, const Prob &P, const double *q, double delta, Stage &st) {
+    eval(c, P.t, q, true, distmax_, *P.kept);
+    const Frame &f = c.f;
+    const long nv = nv_;
+    const size_t nh = hinge_q_.size();
+    st = Stage();
+    st.H = f.H, st.g = f.g;
+    st.lb.setConstant(nv, -INFINITY), st.ub.setConstant(nv, INFINITY);
+    for (size_t h = 0; h < nh; h++)
+      st.lb[hinge_d_[h]] = P.lo[h] - q[hinge_q_[h]], st.ub[hinge_d_[h]] = P.hi[h] - q[hinge_q_[h]];
+    VectorXd &v = c.v, &sum = c.vsum, e(nv);
+    v.resize(nv), sum.setZero(nv);
+    Eigen::Matrix<double, 3, 3, Eigen::RowMajor> D, Dsum = Eigen::Matrix3d::Zero();
+    auto add = [&](const VectorXd &x, const Eigen::Matrix<double, 3, 3, Eigen::RowMajor> &J, double scale) {
+      const Vector3d rot = J.transpose() * x.segment<3>(3);   // J' x: J the identity but on the root rotation
+      st.g += scale * x;
+      st.g.segment<3>(3) += rot - scale * x.segment<3>(3);
+    };
+    for (const Side &s : P.sides) {
+      mj_differentiatePos(m_, v.data(), 1.0, s.q1.data(), q);
+      mjd_subQuat(q + 3, s.q1.data() + 3, D.data(), nullptr);
+      for (int64_t j : hinge_d_) st.H(j, j) += P.w_vel, st.g[j] += P.w_vel * v[j];
+      if (s.has2) {
+        st.H.diagonal() += lam_;
+        e = lam_.cwiseProduct(v - s.v2);
+        add(e, D, 1.0);
+      }
+      if (const long rows = con_w_[size_t(s.i)].size()) {
+        VectorXd hg(rows), hc(rows);
+        const bool later = s.step == 1;
+        later ? contact(s.i, s.p1, f.p, hg.data(), hc.data()) : contact(s.i, f.p, s.p1, hg.data(), hc.data());
+        const RowMat &dirs = later ? con_tan_next_[size_t(s.i)] : con_tan_[size_t(s.i)];
+        RowMat A(rows, nv);
+        for (long r = 0; r < rows; r++)
+          slot_row(f, con_slots_[size_t(s.i)][size_t(r / 2)], dirs.row(r).transpose(), A.row(r).data());
+        st.H.noalias() += A.transpose() * (hc.asDiagonal() * A);
+        st.g.noalias() -= double(s.step) * (A.transpose() * hg);
+      }
+      sum += v, Dsum += D;
+      for (size_t h = 0; h < nh; h++) {   // q1 holds the joint ranges, so the box holds q1 - q
+        const double d1 = s.q1[hinge_q_[h]] - q[hinge_q_[h]];
+        st.lb[hinge_d_[h]] = std::max(st.lb[hinge_d_[h]], d1 - vmax_[long(h)]);
+        st.ub[hinge_d_[h]] = std::min(st.ub[hinge_d_[h]], d1 + vmax_[long(h)]);
+      }
+    }
+    if (P.sides.size() == 2) {   // the second difference centred at t
+      st.H.diagonal() += 4.0 * lam_;
+      e = lam_.cwiseProduct(sum);
+      add(e, Dsum, 2.0);
+    }
+    VectorXd lx, ux;
+    box(st.lb, st.ub, delta, lx, ux);
+    ground_rows(c, lx.data(), ux.data(), st);
+    for (long i = 0; P.w_coll > 0.0 && i < margin_.size(); i++)   // every pair the distance query resolves
+      if (f.coll.dist[i] < distmax_) {
+        coll_.gradient(c.d, f.jacp.data(), f.jacr.data(), nv, f.coll, i, c.tmp.data(), c.tmp.data() + nv);
+        push_row(st.Cc, st.lc, c.tmp.data(), margin_[i] - f.coll.dist[i], nv);
+        st.wc.push_back(P.w_coll);
+      }
+    st.ten = &ten_A_;
+    st.lten = ten_b_;
+    for (long r = 0; r < ten_b_.size(); r++)
+      for (size_t h = 0; h < nh; h++) st.lten[r] -= ten_Ah_(r, long(h)) * q[hinge_q_[h]];
+  }
+
+  // Solver.missed_pairs of the frame f in the stage st -> whether any; sample (n, 2) and hull.
+  bool missed_pairs(const Frame &f, const Stage &st, VecI &sample, VecI &hull) const {
+    const double low = ground_margin_ - k_.hard_tol;
+    sample.clear(), hull.clear();
+    for (size_t i = 0; i < f.gs.size(); i++)
+      if (f.gd[i] < low && !std::binary_search(st.covered.begin(), st.covered.end(), f.gs[i] * boxes_.rows() + f.gp[i]))
+        sample.push_back(f.gs[i]), sample.push_back(f.gp[i]);
+    for (long i = 0; i < f.hull.dist.size(); i++)
+      if (f.hull.dist[i] < low && std::find(st.hull.begin(), st.hull.end(), i) == st.hull.end()) hull.push_back(i);
+    return !sample.empty() || !hull.empty();
+  }
+
+  void pose(Ctx &c, int t, const double *q, bool with_jac) const {
+    mjData *d = c.d;
+    for (size_t i = 0; i < mocap_.size(); i++) {
+      std::copy_n(obj_pos_.row(long(i) * T_ + t).data(), 3, d->mocap_pos + 3 * mocap_[i]);
+      std::copy_n(obj_quat_.row(long(i) * T_ + t).data(), 4, d->mocap_quat + 4 * mocap_[i]);
+    }
+    std::copy_n(q, m_->nq, d->qpos);
+    mj_kinematics(m_, d);
+    mj_comPos(m_, d);
+    if (!with_jac) return;
+    const long n = m_->nbody * 3 * nv_;
+    c.f.jacp.assign(size_t(n), 0.0), c.f.jacr.assign(size_t(n), 0.0);
+    for (int b = 1; b < m_->nbody; b++)
+      mj_jacBody(m_, d, c.f.jacp.data() + b * 3 * nv_, c.f.jacr.data() + b * 3 * nv_, b);
+  }
+
+  // Solver.add_ground_rows: the rows of the (sample, box) pairs sample and of the hull pairs hull, linearised at the
+  // iterate q of the stage st of frame t, join it.
+  void add_ground_rows(Ctx &c, int t, Stage &st, const double *q, const VecI &sample, const VecI &hull) const {
+    pose(c, t, q, true);
+    const Frame &f = c.f;
+    const long nv = nv_;
+    for (size_t i = 0; i < sample.size(); i += 2) {
+      const int64_t s = sample[i], p = sample[i + 1], b = fs_bid_[size_t(s)];
+      const Vector3d r = Map<const Eigen::Matrix<double, 3, 3, Eigen::RowMajor>>(c.d->xmat + 9 * b)
+                         * fs_local_.row(s).transpose(),
+                     x = Map<const Vector3d>(c.d->xpos + 3 * b) + r;
+      double dd, g[3];
+      box_distance(x.data(), boxes_.row(p).data(), dd, g);
+      point_row(f.jacp.data() + b * 3 * nv, f.jacr.data() + b * 3 * nv, nv, r, Map<const Vector3d>(g), c.tmp.data());
+      push_row(st.Cs, st.ls, c.tmp.data(), ground_margin_ - dd, nv);
+      st.sample.push_back(s), st.sample.push_back(p);
+      const int64_t key = s * boxes_.rows() + p;
+      const auto at = std::lower_bound(st.covered.begin(), st.covered.end(), key);
+      if (at == st.covered.end() || *at != key) st.covered.insert(at, key);
+    }
+    if (hull.empty()) return;
+    PoseDist rec;
+    hull_.query_pairs(m_, c.d, hull, rec);
+    for (int64_t i : hull) {
+      hull_.gradient(c.d, f.jacp.data(), f.jacr.data(), nv, rec, i, c.tmp.data(), c.tmp.data() + nv);
+      push_row(st.Ch, st.lh, c.tmp.data(), ground_margin_ - rec.dist[i], nv);
+      st.hull.push_back(i);
+    }
+  }
+
+  // Solver.trial_rows at the rejected trial pose q_trial = q (+) step of frame t: its ground rows (ground) and its
+  // collision rows (coll) join st -> rows added.
+  int trial_rows(Ctx &c, int t, const double *q_trial, const VectorXd &step, bool ground, double w_coll,
+                 std::array<Kept, 2> &kept, Stage &st) {
+    eval(c, t, q_trial, true, coll_margin_, kept);
+    const Frame &f = c.f;
+    const long nv = nv_;
+    Map<const VectorXd> row(c.tmp.data(), nv);
+    int n = 0;
+    for (size_t i = 0; ground && i < f.gs.size(); i++) {
+      if (!(f.gd[i] < ground_margin_)) continue;
+      const int64_t s = f.gs[i], b = fs_bid_[size_t(s)];
+      const Vector3d r = Map<const Eigen::Matrix<double, 3, 3, Eigen::RowMajor>>(c.d->xmat + 9 * b)
+                         * fs_local_.row(s).transpose();
+      point_row(f.jacp.data() + b * 3 * nv, f.jacr.data() + b * 3 * nv, nv, r, Map<const Vector3d>(f.gg.data() + 3 * i),
+                c.tmp.data());
+      push_row(st.Ch, st.lh, c.tmp.data(), ground_margin_ - f.gd[i] + row.dot(step), nv), n++;
+    }
+    for (long i = 0; ground && i < f.hull.dist.size(); i++) {
+      if (!(f.hull.dist[i] < ground_margin_)) continue;
+      hull_.gradient(c.d, f.jacp.data(), f.jacr.data(), nv, f.hull, i, c.tmp.data(), c.tmp.data() + nv);
+      push_row(st.Ch, st.lh, c.tmp.data(), ground_margin_ - f.hull.dist[i] + row.dot(step), nv), n++;
+    }
+    for (long i = 0; w_coll > 0.0 && i < margin_.size(); i++) {
+      if (!(f.coll.dist[i] < margin_[i])) continue;
+      coll_.gradient(c.d, f.jacp.data(), f.jacr.data(), nv, f.coll, i, c.tmp.data(), c.tmp.data() + nv);
+      push_row(st.Cc, st.lc, c.tmp.data(), margin_[i] - f.coll.dist[i] + row.dot(step), nv), n++;
+      st.wc.push_back(w_coll), st.pair.push_back(i);
+    }
+    return n;
+  }
+
+  // FrameProblem.solve: Gauss-Newton steps from q (in place) -> the merit terms of the result; it: the steps.
+  Merit solve(Ctx &c, const Prob &P, VectorXd &q, int max_iter, int &it) {
+    const long nq = m_->nq;
+    Merit M = merit(c, P, q.data(), true), Mt;
+    double rho = 0.0, delta = k_.delta_max, lam = 0.0, alpha = 0.0, merit0 = 0.0;
+    bool have = false;
+    Stage st;
+    VectorXd dq, q_try(nq);
+    VecI sample, hull;
+    for (it = 0; it < max_iter;) {
+      if (!have) stage(c, P, q.data(), delta, st), have = true;
+      const int status = frame_qp(c, st, delta, dq, lam);
+      bool accepted = false, missed = false;
+      if (status == 0) {
+        rho = std::max(lam, 0.5 * (rho + lam));   // Powell's
+        merit0 = M.cost + rho * M.hard;
+        for (double a : k_.alphas) {
+          alpha = a, q_try = q;
+          mj_integratePos(m_, q_try.data(), dq.data(), alpha);
+          Mt = merit(c, P, q_try.data(), true);
+          if ((missed = missed_pairs(c.f, st, sample, hull))) break;
+          if ((accepted = Mt.cost + rho * Mt.hard < merit0)) break;
+        }
+      }
+      if (missed) {
+        add_ground_rows(c, P.t, st, q.data(), sample, hull);
+        continue;
+      }
+      it++;
+      if (!accepted) {
+        delta *= 0.5;
+        if (delta < k_.delta_min) break;
+        int rows = 0;
+        if (status == 0 && ((P.w_coll > 0.0 && Mt.coll > M.coll + k_.raise_tol) || Mt.ground > M.ground + k_.raise_tol))
+          rows = trial_rows(c, P.t, q_try.data(), alpha * dq, true, P.w_coll, *P.kept, st);
+        if (!rows && status == 0 && dq.cwiseAbs().maxCoeff() < k_.step_tol && M.hard_max <= k_.hard_tol) break;
+        continue;
+      }
+      q = q_try, M = Mt, have = false;
+      const double rel = (merit0 - (M.cost + rho * M.hard)) / std::max(std::fabs(merit0), 1e-12);
+      delta = alpha >= 1.0 ? std::min(2.0 * delta, k_.delta_max) : std::max(0.5 * delta, k_.delta_min);
+      if ((rel < k_.ftol || alpha * dq.cwiseAbs().maxCoeff() < k_.step_tol) && M.hard_max <= k_.hard_tol) break;
+    }
+    return M;
+  }
+
+  // Solver.clip_hinges of the hinges of q, in place, for the joint ranges lo, hi.
+  void clip_hinges(Ctx &c, double *q, const double *lo, const double *hi) {
+    const long nh = long(hinge_q_.size());
+    VectorXd qh(nh), qc(nh);
+    for (long h = 0; h < nh; h++) qh[h] = q[hinge_q_[size_t(h)]], qc[h] = std::min(std::max(qh[h], lo[h]), hi[h]);
+    auto violation = [&](const VectorXd &x) { return ten_b_.size() ? (ten_b_ - ten_Ah_ * x).maxCoeff() : 0.0; };
+    if (violation(qc) > 0.0) {
+      Stage st;
+      st.H = MatrixXd::Identity(nh, nh), st.g = qc - qh;
+      st.lb = Map<const VectorXd>(lo, nh) - qc, st.ub = Map<const VectorXd>(hi, nh) - qc;
+      st.ten = &ten_Ah_, st.lten = ten_b_ - ten_Ah_ * qc;
+      VectorXd dx;
+      double lam;
+      if (frame_qp(c, st, k_.clip_reach, dx, lam) != 0 || violation(qc + dx) > k_.hard_tol)
+        throw std::runtime_error("no hinge values inside the joint and tendon ranges");
+      qc += dx;
+    }
+    for (long h = 0; h < nh; h++) q[hinge_q_[size_t(h)]] = qc[h];
+  }
+
+  // FrameProblem.start: the start pose of a frame of a pass.
+  VectorXd start(Ctx &c, const Prob &P) {
+    const Side &s = P.sides[0];
+    if (!s.has2) return s.q1;
+    VectorXd q = s.q1;
+    mj_integratePos(m_, q.data(), s.v2.data(), 1.0);
+    clip_hinges(c, q.data(), P.lo, P.hi);
+    restore_ground(c, q.data());
+    auto pick = [&](const VectorXd &x) {
+      const Merit M = merit(c, P, x.data(), false);
+      return M.cost + k_.hard_w * M.hard * (M.hard_max > k_.hard_tol);
+    };
+    return pick(s.q1) <= pick(q) ? s.q1 : q;
+  }
+
+  // ------------------------------------------------------------------------------------------- out of the ground
+  struct Rows {   // rows G d >= b of a root translation d, and their lift rows d_z >= lift
+    std::vector<double> G, b, lift;
+  };
+
+  // Solver.shift_rows at the pose of c.d translated by shift -> whether every pair clears.
+  bool shift_rows(Ctx &c, const Vector3d &shift, Rows &R) const {
+    mjData *d = c.d;
+    Frame &f = c.f;
+    const double margin = ground_margin_, reach = margin + ground_near_;
+    R.G.clear(), R.b.clear(), R.lift.clear();
+    ground_query(d, reach, f, shift);
+    std::vector<double> x0(robot_geom_.size() * 3);
+    for (size_t i = 0; i < robot_geom_.size(); i++) {
+      double *x = d->geom_xpos + 3 * robot_geom_[i];
+      std::copy_n(x, 3, x0.data() + 3 * i);
+      for (int a = 0; a < 3; a++) x[a] += shift[a];
+    }
+    hull_.query(m_, d, reach, PoseDist(), f.hull);
+    double hmin = INFINITY;
+    for (double h : f.gd) hmin = std::min(hmin, h);
+    for (long i = 0; i < f.hull.dist.size(); i++)
+      if (f.hull.dist[i] < reach) hmin = std::min(hmin, f.hull.dist[i]);
+    const bool clear = hmin >= margin - k_.hard_tol;
+    auto row = [&](const Vector3d &g, double h, double z, int64_t box) {
+      R.G.insert(R.G.end(), g.data(), g.data() + 3);
+      R.b.push_back(margin - h + g.dot(shift));
+      R.lift.push_back(boxes_(box, 5) + margin - z + shift[2]);
+    };
+    if (!clear || !shift.isZero(0.0)) {
+      for (size_t i = 0; i < f.gs.size(); i++) {
+        const int64_t s = f.gs[i], b = fs_bid_[size_t(s)];
+        const double z = d->xpos[3 * b + 2] + shift[2]
+                         + Map<const Row3>(d->xmat + 9 * b + 6).dot(fs_local_.row(s));
+        row(Map<const Vector3d>(f.gg.data() + 3 * i), f.gd[i], z, f.gp[i]);
+      }
+      for (long i = 0; i < f.hull.dist.size(); i++) {
+        if (!(f.hull.dist[i] < reach)) continue;
+        Vector3d u = f.hull.p2.row(i) - f.hull.p1.row(i);   // the robot is the first body of the pair
+        const double norm = u.norm();
+        u = norm < 1e-12 ? Vector3d::Zero().eval() : (-u / (f.hull.dist[i] < 0 ? -norm : norm)).eval();
+        double z = INFINITY;
+        for (int64_t k = hull_.start[size_t(i)]; k < hull_.start[size_t(i)] + hull_.count[size_t(i)]; k++) {
+          const int64_t g = hull_.a[size_t(k)];
+          const double *Rz = d->geom_xmat + 9 * g + 6, *bb = m_->geom_aabb + 6 * g;
+          double low = d->geom_xpos[3 * g + 2];
+          for (int a = 0; a < 3; a++) low += Rz[a] * bb[a] - std::fabs(Rz[a]) * bb[3 + a];
+          z = std::min(z, low);
+        }
+        row(u, f.hull.dist[i], z, hull_box_[size_t(i)]);
+      }
+    }
+    for (size_t i = 0; i < robot_geom_.size(); i++) std::copy_n(x0.data() + 3 * i, 3, d->geom_xpos + 3 * robot_geom_[i]);
+    return clear;
+  }
+
+  // solver.least_translation: the least-norm d with G d >= b; rows that no d holds together give way to their lift
+  // rows, the one of least lift first, in place.
+  static Vector3d least_translation(Rows &R) {
+    Vector3d x;
+    for (;;) {
+      const std::vector<int64_t> conflict = roto::least_norm(R.G.data(), R.b.data(), R.b.size(), x.data());
+      if (conflict.empty()) return x;
+      size_t i = size_t(conflict[0]);
+      for (int64_t k : conflict)
+        if (R.lift[size_t(k)] < R.lift[i]) i = size_t(k);
+      R.G[3 * i] = 0.0, R.G[3 * i + 1] = 0.0, R.G[3 * i + 2] = 1.0;
+      R.b[i] = R.lift[i], R.lift[i] = INFINITY;
+    }
+  }
+
+  // Solver.descend -> whether a shift clears; best: the shift.
+  bool descend(Ctx &c, Rows R, Vector3d &best) const {
+    Vector3d d = least_translation(R);
+    bool found = false;
+    Rows add;
+    for (int round = 0; round < k_.restore_rounds; round++) {
+      if (found && best.norm() - d.norm() <= k_.shift_tol) break;
+      if (shift_rows(c, d, add)) {
+        best = d, found = true, R = add;
+      } else {
+        R.G.insert(R.G.end(), add.G.begin(), add.G.end()), R.b.insert(R.b.end(), add.b.begin(), add.b.end());
+        R.lift.insert(R.lift.end(), add.lift.begin(), add.lift.end());
+      }
+      d = least_translation(R);
+    }
+    return found;
+  }
+
+  // Solver.restore_ground of one pose q, in place.
+  void restore_ground(Ctx &c, double *q) const {
+    std::copy_n(q, m_->nq, c.d->qpos);
+    mj_kinematics(m_, c.d);
+    Rows R;
+    if (shift_rows(c, Vector3d::Zero(), R)) return;
+    Rows up;
+    up.b = R.lift, up.lift = R.lift;
+    for (size_t i = 0; i < R.b.size(); i++) up.G.insert(up.G.end(), {0.0, 0.0, 1.0});
+    const bool same = up.G == R.G && up.b == R.b;
+    Vector3d best, other;
+    bool found = descend(c, R, best);
+    if (!same && descend(c, up, other) && (!found || other.norm() < best.norm())) best = other, found = true;
+    if (!found) throw std::runtime_error("no root translation clears the ground");
+    for (int a = 0; a < 3; a++) q[a] += best[a];
+  }
+
+  void slots(const mjData *d, Mat3 &p, Mat3 &r, Mat3 &n) const {
+    p.resize(K_, 3), r.resize(K_, 3), n.resize(K_, 3);
+    for (long k = 0; k < K_; k++) {
+      const int64_t b = slot_bid_[size_t(k)];
+      Map<const Eigen::Matrix<double, 3, 3, Eigen::RowMajor>> R(d->xmat + 9 * b);
+      r.row(k) = (R * slot_local_.row(k).transpose()).transpose();
+      p.row(k) = Map<const Row3>(d->xpos + 3 * b) + r.row(k);
+      n.row(k) = (R * slot_nlocal_.row(k).transpose()).transpose();
+    }
+  }
+
   VecI hull_near(const Frame &f) const {
     VecI out;
     for (long i = 0; i < f.hull.dist.size(); i++)
@@ -511,7 +1243,7 @@ class Engine {
   }
 
   // The measures of pose q at frame t into c.f; collision queries stop at the cutoff.
-  void eval(Ctx &c, int t, const double *q, bool with_jac, double cutoff) {
+  void eval(Ctx &c, int t, const double *q, bool with_jac, double cutoff, std::array<Kept, 2> &kept) {
     mjData *d = c.d;
     Frame &f = c.f;
     const long nv = nv_, nb_ = m_->nbody;
@@ -627,10 +1359,9 @@ class Engine {
     }
     // ground: floor samples and hull pairs within reach
     const double reach = ground_margin_ + ground_near_;
-    ground_query(d, reach, f);
+    ground_query(d, reach, f, Vector3d::Zero());
     hull_.query(m_, d, reach, PoseDist(), f.hull);
     // collision pairs, from the kept queries of this frame's poses
-    auto &kept = cache_[size_t(t)];
     Map<const VectorXd> qv(q, m_->nq);
     int hit = -1;
     for (int i = 0; i < 2; i++)
@@ -691,13 +1422,14 @@ class Engine {
 
   // Solver.FloorSamples.heights: the ground distance of every floor sample (the bound of its body when the body is
   // beyond reach) and the (sample, box) pairs under reach.
-  void ground_query(const mjData *d, double reach, Frame &f) const {
+  void ground_query(const mjData *d, double reach, Frame &f, const Vector3d &shift) const {
     const size_t B = fs_bodies_.size(), N = fs_bid_.size(), P = size_t(boxes_.rows());
     std::vector<double> low(B);
     for (size_t i = 0; i < B; i++) {
       double dmin = INFINITY, dd, g[3];
       for (size_t p = 0; p < P; p++) {
-        box_distance(d->xpos + 3 * fs_bodies_[i], boxes_.row(long(p)).data(), dd, g);
+        const Vector3d o = Map<const Vector3d>(d->xpos + 3 * fs_bodies_[i]) + shift;
+        box_distance(o.data(), boxes_.row(long(p)).data(), dd, g);
         dmin = std::min(dmin, dd);
       }
       low[i] = dmin - fs_radius_[long(i)];
@@ -711,7 +1443,7 @@ class Engine {
         continue;
       }
       const int64_t b = fs_bid_[s];
-      const Vector3d x = Map<const Vector3d>(d->xpos + 3 * b)
+      const Vector3d x = Map<const Vector3d>(d->xpos + 3 * b) + shift
                          + Map<const Eigen::Matrix<double, 3, 3, Eigen::RowMajor>>(d->xmat + 9 * b)
                            * fs_local_.row(long(s)).transpose();
       double hmin = INFINITY, dd, g[3];
@@ -822,10 +1554,6 @@ class Engine {
     std::vector<double> nrm, off, tri, centre, radius;
     RowMat pos, rot;
   };
-  struct Kept {
-    VectorXd q;
-    PoseDist rec;
-  };
 
   const mjModel *m_ = nullptr;
   long nv_ = 0, T_ = 0, K_ = 0;
@@ -844,8 +1572,18 @@ class Engine {
   std::vector<Csr> mesh_;
   std::vector<Gap> gap_;
   std::vector<Calm> calm_;
+  VecI hinge_q_, hinge_d_, hull_box_, robot_geom_;
+  VectorXd hinge_lo_, hinge_hi_, vmax_, ten_b_, lam_;
+  RowMat ten_A_, ten_Ah_;
+  double w_coll_ = 0, coll_margin_ = 0, distmax_ = 0;
+  struct {
+    double delta_max, delta_min, ftol, hard_tol, step_tol, raise_tol, warm_vel, hard_w, row_inset, clip_reach, shift_tol;
+    int warm_iter, restore_rounds;
+    std::vector<double> alphas;
+  } k_;
   std::vector<Ctx> ctx_;
-  std::vector<std::array<Kept, 2>> cache_;
+  std::vector<std::array<Kept, 2>> cache_;                 // the collision queries kept per frame: of the SQP
+  std::vector<std::vector<std::array<Kept, 2>>> wcache_;   // and of each concurrent pass of the warm start
 };
 
 }  // namespace
@@ -854,5 +1592,12 @@ void bind_engine(nb::module_ &m) {
   nb::class_<Engine>(m, "Engine")
       .def(nb::init<nb::dict>())
       .def("frame", &Engine::frame)
-      .def("pass_", &Engine::pass);
+      .def("pass_", &Engine::pass)
+      .def("frame_solve", &Engine::frame_solve)
+      .def("frame_merit", &Engine::frame_merit)
+      .def("frame_start", &Engine::frame_start)
+      .def("sequential", &Engine::sequential)
+      .def("pick_terms", &Engine::pick_terms)
+      .def("restore", &Engine::restore)
+      .def("qp_counts", &Engine::qp_counts);
 }
