@@ -2,8 +2,11 @@
 // (pieces.cpp) and the frame evaluation (engine.cpp).
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <numeric>
+#include <vector>
 
 #include "fp.hpp"
 
@@ -88,5 +91,90 @@ inline double hull_distance(const double *p, size_t F, const double *N, const do
   }
   return d;
 }
+
+// A convex hull with a tree of bounding boxes over its triangles: hull_distance at any distance in O(log F). The
+// nearest triangle gives the distance of a point outside or inside (inside, the nearest surface point is the foot on
+// the nearest face plane); the point is inside when it lies on the side of that surface point where an interior
+// point g of the hull lies, as the nearest point c of a convex set to p outside it has (p - c) . (g - c) < 0.
+struct HullTree {
+  struct Node {
+    double lo[3], hi[3];
+    int left, first, count;   // children left and left + 1, or the triangles order[first .. first + count)
+  };
+  std::vector<double> nrm, off, tri;
+  std::vector<Node> nodes;
+  std::vector<int> order;
+  double g[3] = {0, 0, 0};
+
+  HullTree() = default;
+  HullTree(std::vector<double> nrm_, std::vector<double> off_, std::vector<double> tri_)
+      : nrm(std::move(nrm_)), off(std::move(off_)), tri(std::move(tri_)), order(off.size()) {
+    std::iota(order.begin(), order.end(), 0);
+    for (size_t i = 0; i < tri.size(); i++) g[i % 3] += tri[i] / double(tri.size() / 3);
+    nodes.reserve(2 * off.size() + 1);
+    nodes.emplace_back();
+    split(0, 0, int(off.size()));
+  }
+
+  void split(int at, int first, int count) {
+    Node n;
+    for (int a = 0; a < 3; a++) n.lo[a] = INFINITY, n.hi[a] = -INFINITY;
+    auto centre = [&](int f, int a) { return tri[9 * f + a] + tri[9 * f + 3 + a] + tri[9 * f + 6 + a]; };
+    for (int i = first; i < first + count; i++)
+      for (int k = 0; k < 9; k++) {
+        const double x = tri[9 * order[i] + k];
+        n.lo[k % 3] = std::min(n.lo[k % 3], x), n.hi[k % 3] = std::max(n.hi[k % 3], x);
+      }
+    n.left = -1, n.first = first, n.count = count;
+    if (count > 4) {
+      int a = 0;
+      for (int k = 1; k < 3; k++)
+        if (n.hi[k] - n.lo[k] > n.hi[a] - n.lo[a]) a = k;
+      std::nth_element(order.begin() + first, order.begin() + first + count / 2, order.begin() + first + count,
+                       [&](int x, int y) { return centre(x, a) < centre(y, a); });
+      n.left = int(nodes.size()), n.count = 0;
+      nodes.emplace_back(), nodes.emplace_back();
+      nodes[at] = n;
+      split(n.left, first, count / 2), split(n.left + 1, first + count / 2, count - count / 2);
+      return;
+    }
+    nodes[at] = n;
+  }
+
+  // The signed distance of p; nout (3): the unit normal of the nearest surface point.
+  double distance(const double *p, double *nout) const {
+    auto bound = [&](const Node &n) {   // the squared distance of p to the box of n
+      double s = 0.0;
+      for (int a = 0; a < 3; a++) {
+        const double e = std::max(std::max(n.lo[a] - p[a], p[a] - n.hi[a]), 0.0);
+        s += e * e;
+      }
+      return s;
+    };
+    int stack[64], top = 0, face = -1;
+    double best = INFINITY, c[3] = {0, 0, 0}, cp[3];
+    stack[top++] = 0;
+    while (top) {
+      const Node &n = nodes[stack[--top]];
+      if (bound(n) > best * best) continue;
+      for (int i = n.first; i < n.first + n.count; i++) {
+        const int f = order[i];
+        closest(p, tri.data() + 9 * f, tri.data() + 9 * f + 3, tri.data() + 9 * f + 6, cp);
+        const double e = gap(p, cp);
+        if (e < best || (e == best && f < face)) best = e, face = f, c[0] = cp[0], c[1] = cp[1], c[2] = cp[2];
+      }
+      if (n.left < 0) continue;
+      const bool swap = bound(nodes[n.left]) < bound(nodes[n.left + 1]);   // the nearer child last, popped first
+      stack[top++] = n.left + (swap ? 1 : 0), stack[top++] = n.left + (swap ? 0 : 1);
+    }
+    const double side = (p[0] - c[0]) * (g[0] - c[0]) + (p[1] - c[1]) * (g[1] - c[1]) + (p[2] - c[2]) * (g[2] - c[2]);
+    if (best > 0.0 && side < 0.0) {
+      for (int a = 0; a < 3; a++) nout[a] = (p[a] - c[a]) / best;
+      return best;
+    }
+    for (int a = 0; a < 3; a++) nout[a] = nrm[3 * face + a];
+    return fp::matmul3(p, nrm.data() + 3 * face, 1) + off[face];   // inside: the value of the nearest face plane
+  }
+};
 
 }  // namespace roto

@@ -386,7 +386,7 @@ def test_merit_directional_derivative_matches_the_model(clip, q_warm):
     q = q_warm
     stages, c, _ = clip.assemble(q, DELTA_MAX)
     prob = ocp.OcpProblem(stages=stages, c=c, lam=clip.lam, hinge_dof=clip.hinge_dof, delta=DELTA_MAX)
-    step = ocp.solve_step(prob, ocp.HpipmCache())
+    step = ocp.solve_step(prob)
     assert step.status == 0
     dq = step.dq
     # model: the linear term of the QP cost along dq, and its contact part alone

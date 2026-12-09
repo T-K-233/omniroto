@@ -6,6 +6,10 @@
 //            + sum_{t<T-1} -grad_t' a_t + 0.5 a_t' diag(curv_t) a_t,   a_t = conC_t x_t + conD_t x_{t+1}
 //            + sum_t w_t' max(lsoft_t - soft_t x_t, 0)
 //   subject to lx_t <= x_t <= ux_t,  vlo_t <= (x_{t+1} - x_t)[hinge] <= vhi_t,  hard_t x_t >= lhard_t
+//
+// A hard row can also be given by its body: row i = fW_i J6_b, fW_i (6) and J6_b (6, n) the Jacobian of body b = fb_i
+// (the ground rows of the samples of a foot are of this kind). These rows enter the reduced system as
+// J6_b' (sum_i d_i fW_i' fW_i) J6_b, a 6 x 6 sum per row in place of an n x n one.
 #pragma once
 
 #include <algorithm>
@@ -66,12 +70,14 @@ struct Band {
   }
 };
 
-// One frame of a step QP. The contact and velocity fields couple it to the next frame; empty: none.
+// One frame of a step QP. The contact and velocity fields couple it to the next frame; empty: none. The hard rows
+// are the rows of hard, then the rows by body (J6 (6 B, n), fW (rows, 6), fb, lfact).
 struct QpStage {
   Eigen::MatrixXd H;
   Eigen::VectorXd g, lx, ux;
-  RowMat hard, soft, conC, conD;
-  Eigen::VectorXd lhard, lsoft, wsoft, cgrad, ccurv, vlo, vhi;
+  RowMat hard, soft, conC, conD, J6, fW;
+  std::vector<int> fb;
+  Eigen::VectorXd lhard, lfact, lsoft, wsoft, cgrad, ccurv, vlo, vhi;
 };
 
 struct QpOut {
@@ -97,7 +103,8 @@ class BandQp {
     const int nh = T > 1 && st[0].vlo.size() ? int(hinge.size()) : 0;
     const size_t N = size_t(T) * n, V = size_t(std::max(T - 1, 0)) * nh;
     std::vector<size_t> ho(T + 1, 0), so(T + 1, 0);
-    for (int t = 0; t < T; t++) ho[t + 1] = ho[t] + st[t].lhard.size(), so[t + 1] = so[t] + st[t].lsoft.size();
+    for (int t = 0; t < T; t++)
+      ho[t + 1] = ho[t] + st[t].lhard.size() + st[t].lfact.size(), so[t + 1] = so[t] + st[t].lsoft.size();
     const size_t nH = ho[T], nS = so[T];
     const size_t oUb = N, oVlo = 2 * N, oVhi = oVlo + V, oHard = oVhi + V, oSoft = oHard + nH, m1 = oSoft + nS;
     const size_t m = m1 + nS;   // then the rows s >= 0
@@ -138,6 +145,7 @@ class BandQp {
       b.segment(oUb + size_t(t) * n, n) = -st[t].ux;
       if (nh && t + 1 < T) b.segment(oVlo + size_t(t) * nh, nh) = st[t].vlo, b.segment(oVhi + size_t(t) * nh, nh) = -st[t].vhi;
       b.segment(oHard + ho[t], st[t].lhard.size()) = st[t].lhard;
+      b.segment(oHard + ho[t] + st[t].lhard.size(), st[t].lfact.size()) = st[t].lfact;
       b.segment(oSoft + so[t], st[t].lsoft.size()) = st[t].lsoft;
       w.segment(so[t], st[t].wsoft.size()) = st[t].wsoft;
     }
@@ -153,6 +161,11 @@ class BandQp {
       for (int t = 0; t < T; t++) {
         const auto xt = x.segment(size_t(t) * n, n);
         if (st[t].hard.rows()) y.segment(oHard + ho[t], st[t].hard.rows()).noalias() = st[t].hard * xt;
+        if (const auto k = st[t].fW.rows()) {
+          u6_.noalias() = st[t].J6 * xt;
+          for (long i = 0; i < k; i++)
+            y[oHard + ho[t] + st[t].hard.rows() + i] = st[t].fW.row(i).dot(u6_.segment<6>(6 * st[t].fb[i]));
+        }
         if (st[t].soft.rows()) y.segment(oSoft + so[t], st[t].soft.rows()).noalias() = st[t].soft * xt;
       }
     };
@@ -167,6 +180,12 @@ class BandQp {
       for (int t = 0; t < T; t++) {
         auto xt = x.segment(size_t(t) * n, n);
         if (st[t].hard.rows()) xt.noalias() += st[t].hard.transpose() * y.segment(oHard + ho[t], st[t].hard.rows());
+        if (const auto k = st[t].fW.rows()) {
+          u6_.setZero(st[t].J6.rows());
+          for (long i = 0; i < k; i++)
+            u6_.segment<6>(6 * st[t].fb[i]) += y[oHard + ho[t] + st[t].hard.rows() + i] * st[t].fW.row(i).transpose();
+          xt.noalias() += st[t].J6.transpose() * u6_;
+        }
         if (st[t].soft.rows()) xt.noalias() += st[t].soft.transpose() * y.segment(oSoft + so[t], st[t].soft.rows());
       }
     };
@@ -234,6 +253,19 @@ class BandQp {
           rows_ = dvec.segment(oHard + ho[t], k).cwiseSqrt().asDiagonal() * st[t].hard;
           M_.D[t].selfadjointView<Eigen::Lower>().rankUpdate(rows_.transpose());
         }
+        if (const auto k = st[t].fW.rows()) {
+          const long B = st[t].J6.rows() / 6;
+          S6_.assign(size_t(B), Eigen::Matrix<double, 6, 6>::Zero());
+          for (long i = 0; i < k; i++) {
+            const Eigen::Matrix<double, 6, 1> w = st[t].fW.row(i).transpose();
+            S6_[size_t(st[t].fb[i])].noalias() += (dvec[oHard + ho[t] + st[t].hard.rows() + i] * w) * w.transpose();
+          }
+          for (long b = 0; b < B; b++) {
+            const auto Jb = st[t].J6.middleRows(6 * b, 6);
+            T6_.noalias() = S6_[size_t(b)] * Jb;
+            M_.D[t].triangularView<Eigen::Lower>() += Jb.transpose() * T6_;
+          }
+        }
         if (const auto k = st[t].soft.rows()) {
           const auto d6 = dvec.segment(oSoft + so[t], k).array();
           const auto d7 = dvec.segment(m1 + so[t], k).array();
@@ -296,7 +328,9 @@ class BandQp {
 
  private:
   Band P_, M_;
-  RowMat rows_;
+  RowMat rows_, T6_;
+  Eigen::VectorXd u6_;
+  std::vector<Eigen::Matrix<double, 6, 6>> S6_;
 };
 
 }  // namespace roto

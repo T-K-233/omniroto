@@ -20,7 +20,7 @@ from typing import NamedTuple
 import mujoco
 import numpy as np
 
-from .. import _core, _fast, collision, hull, kin, ocp
+from .. import _core, _fast, collision, kin, ocp
 from . import contacts, mesh, objects, warm
 from .config import (
     DELTA_MAX,
@@ -129,7 +129,7 @@ class Trial(NamedTuple):
     step: np.ndarray       # (T, nv) the step alpha dq from the iterate
     q_step: np.ndarray     # (T, nq) the iterate (+) step
     q: np.ndarray          # (T, nq) q_step with every root shifted clear of the ground (``Solver.restore_ground``)
-    missed: dict           # frame -> its missed (sample, box) pairs (n, 2) and hull pairs (``Solver.ground_misses``)
+    missed: int            # frames with a ground pair that the step put under ground_margin without a row in the QP
     terms: Terms | None    # of q; None when a frame missed a row
     merit: float           # of q; inf when a frame missed a row
 
@@ -359,7 +359,7 @@ class Solver:
             w_coll=float(self.cfg.w_coll), coll_margin=float(self.cfg.coll_margin), distmax=collision.DISTMAX,
             hull_box=i(self.hull_box), robot_geoms=i(self.robot_geoms),
             w_mesh=0.0 if self.mesh is None else float(self.cfg.w_mesh), mesh=mesh_L,
-            mesh_sel=i([] if self.mesh is None else self.mesh.sel), gap=gap, prune_tol=hull.PRUNE_TOL,
+            mesh_sel=i([] if self.mesh is None else self.mesh.sel), gap=gap,
             calm=[(*(f(a) for a in o.hull._faces), f(o.pos, -1, 3), f(o.rot, -1, 9)) for o in self.calm or ()],
             model=self.model._address, T=T, threads=int(os.environ.get("ROTO_THREADS", 16)), w_damp=W_DAMP,
             slot_bid=i(self.slot_bid), slot_local=f(self.slot_local), slot_nlocal=f(self.slot_nlocal),
@@ -679,143 +679,50 @@ class Solver:
         return np.einsum("kij,kjv->kiv", dirs, kin.point_jacobians(fr.bj, self.slot_bid[ks], fr.r_s[ks])
                          ).reshape(-1, self.nv)
 
-    def _pass(self, q: np.ndarray, with_jac: bool, delta: float,
-              coll_cutoff: float) -> tuple[list[ocp.Stage] | None, np.ndarray, Terms]:
-        """Cost terms of ``q`` and, with ``with_jac``, the linearised stages of the step QP. Collision queries stop at
-        ``coll_cutoff``."""
-        cfg, m, T = self.cfg, self.model, self.T
-        terms = Terms(coll_min_dist=coll_cutoff, frame_coll=np.zeros(T))
-        stages = [] if with_jac else None
-        v = kin.differentiate(m, q[:-1], q[1:])
-        c = np.zeros((T, m.nv))
-        c[1:-1] = v[1:] - v[:-1]
-        terms.smooth = 0.5 * float(np.sum(self.lam * c * c))
-        g_rot = smooth_rotation_gradient(q[:, 3:7], c, self.lam) if with_jac else None
-        qh = q[:, self.hinge_qpos]
-        lim = self.limit_violation(qh)
-        terms.limit_sum, terms.limit_max = float(lim.sum()), float(lim.max())
-        ten = self.tendon_violation(qh)
-        terms.tendon_sum, terms.tendon_max = float(ten.sum()), float(ten.max(initial=0.0))
-        dqh = np.diff(qh, axis=0)
-        vel = self.velocity_violation(dqh)
-        terms.vel_sum, terms.vel_max = float(vel.sum()), float(vel.max(initial=0.0))
-        if self.engine is not None:
-            return self._engine_pass(q, with_jac, delta, coll_cutoff, terms, c, g_rot, qh, dqh)
-        prev_p = prev_fr = None
-        margin_near = self.margin + COLL_NEAR   # pairs within this of the linearisation point get a row
-        for t in range(T):
-            fr = self.frame(t, q[t], with_jac, coll_cutoff=coll_cutoff)
-            p_s, gp, dist = fr.p_s, fr.gp, fr.dist
-            terms.point += fr.point
-            terms.normal += fr.normal
-            terms.mesh += fr.mesh
-            terms.gap += fr.gap
-            # ground contact rows between t-1 and t: p(t) - p(t-1) = d
-            n_con = len(self.con_w[t - 1]) if t > 0 else 0
-            if n_con:
-                r_con, hv, hg, hc = self.contact_huber(t, p_s, prev_p)
-                terms.contact_sum += float(np.abs(r_con).sum())
-                terms.contact_max = max(terms.contact_max, float(np.abs(r_con[self.con_full[t - 1]]).max(initial=0.0)))
-                terms.contact_cost += float(hv.sum())
-            prev_p = p_s
-            fv = np.maximum(cfg.ground_margin - np.concatenate([gp.h, fr.hull_d]), 0.0)
-            terms.ground_sum += float(fv.sum())
-            terms.ground_max = max(terms.ground_max, float(fv.max(initial=0.0)))
-            cv = np.maximum(self.margin - dist, 0.0)
-            cs = float(cv.sum())
-            terms.coll_sum += cs
-            terms.coll_max = max(terms.coll_max, float(cv.max()))
-            terms.coll_min_dist = min(terms.coll_min_dist, float(dist.min()))
-            terms.frame_coll[t] = cs
-            if not with_jac:
-                continue
-            # ---- linearisation
-            if n_con:
-                st_prev = stages[t - 1]
-                # Gauss-Newton model of the Huber cost of r(dq) = r_con - (C dq_t + D dq_{t+1})
-                st_prev.con_C = -self.contact_jacobian(t, prev_fr, False)
-                st_prev.con_D = self.contact_jacobian(t, fr, True)
-                st_prev.con_grad, st_prev.con_curv = hg, hc
-            prev_fr = fr
-            lb, ub = self.hinge_box(qh[t])
-            C_ground, l_ground, rows = self.ground_rows(fr, *ocp.box(lb, ub, delta))
-            terms.n_ground_rows += len(l_ground)
-            active = dist < margin_near
-            C_coll, l_coll = fr.grad[active], self.margin[active] - dist[active]
-            terms.n_coll_rows += int(active.sum())
-            vel_lo, vel_hi = (-self.vmax_frame - dqh[t], self.vmax_frame - dqh[t]) if t < T - 1 else (None, None)
-            C_ten, l_ten = self.tendon_rows(qh[t])
-            fr.g[ROOT_ROT] += g_rot[t]
-            stages.append(ocp.Stage(H=fr.H, g=fr.g, lb=lb, ub=ub, C_ground=C_ground, l_ground=l_ground,
-                                    C_coll=C_coll, l_coll=l_coll, w_coll=np.full(len(l_coll), cfg.w_coll),
-                                    vel_lo=vel_lo, vel_hi=vel_hi, C_ten=C_ten, l_ten=l_ten))
-            self.row_ids[t] = rows._replace(pair=np.flatnonzero(active))
-        return stages, c, terms
-
-    def _engine_pass(self, q, with_jac, delta, coll_cutoff, terms, c, g_rot, qh, dqh):
-        """``_pass`` from the frames on (``_fast.Engine.pass_``, every core)."""
-        T, nv = self.T, self.nv
-        lb, ub = np.full((T, nv), -np.inf), np.full((T, nv), np.inf)
-        lb[:, self.hinge_dof], ub[:, self.hinge_dof] = self.hinge_lo - qh, self.hinge_hi - qh
-        o = self.engine.pass_(np.ascontiguousarray(q, dtype=np.float64), with_jac, float(delta), float(coll_cutoff),
-                              lb, ub)
-        terms.point, terms.normal = float(o["point"].sum()), float(o["normal"].sum())
-        terms.mesh, terms.gap = float(o["mesh"].sum()), float(o["gap"].sum())
-        terms.ground_sum, terms.ground_max = float(o["ground_sum"].sum()), float(o["ground_max"].max())
-        terms.coll_sum, terms.coll_max = float(o["coll_sum"].sum()), float(o["coll_max"].max())
-        terms.coll_min_dist, terms.frame_coll = min(coll_cutoff, float(o["coll_min"].min())), o["coll_sum"]
-        terms.contact_sum, terms.contact_cost = float(o["contact_sum"].sum()), float(o["contact_cost"].sum())
-        terms.contact_max = float(o["contact_max"].max(initial=0.0))
-        if not with_jac:
-            return None, c, terms
-        H, g = o["H"].reshape(T, nv, nv), o["g"]
-        g[:, ROOT_ROT] += g_rot
-        go, co, no = o["ground_off"], o["coll_off"], o["con_off"]
-        so, ho, vo = o["sample_off"], o["hull_off"], o["covered_off"]
-        ten_l = self.ten_b - qh @ self.ten_Ah.T
-        stages = []
-        for t in range(T):
-            con = (None,) * 4 if t == T - 1 or no[t + 1] == no[t] else tuple(
-                o[k][no[t]:no[t + 1]] for k in ("con_C", "con_D", "con_grad", "con_curv"))
-            vel = (None, None) if t == T - 1 else (-self.vmax_frame - dqh[t], self.vmax_frame - dqh[t])
-            stages.append(ocp.Stage(
-                H=H[t], g=g[t], lb=lb[t], ub=ub[t], C_ground=o["C_ground"][go[t]:go[t + 1]],
-                l_ground=o["l_ground"][go[t]:go[t + 1]], C_coll=o["C_coll"][co[t]:co[t + 1]],
-                l_coll=o["l_coll"][co[t]:co[t + 1]], w_coll=np.full(co[t + 1] - co[t], self.cfg.w_coll),
-                vel_lo=vel[0], vel_hi=vel[1], con_C=con[0], con_D=con[1], con_grad=con[2], con_curv=con[3],
-                C_ten=self.ten_A, l_ten=ten_l[t]))
-            self.row_ids[t] = RowIds(o["sample"][so[t]:so[t + 1]], o["pair"][co[t]:co[t + 1]],
-                                     o["hull"][ho[t]:ho[t + 1]], o["covered"][vo[t]:vo[t + 1]])
-        terms.n_ground_rows, terms.n_coll_rows = int(go[-1]), int(co[-1])
-        return stages, c, terms
+    def linearise(self, q: np.ndarray, delta: float) -> Terms:
+        """Cost terms of ``q``; the engine keeps the linearised stages of the step QP at the trust region ``delta``
+        (``step``, ``stages``). Pairs beyond the linearisation band coll_margin + COLL_NEAR get no row."""
+        return Terms(**self.engine.assemble(np.ascontiguousarray(q, dtype=np.float64), float(delta)))
 
     def evaluate(self, q: np.ndarray, coll_cutoff: float = collision.DISTMAX) -> Terms:
         """Cost terms and violations of ``q``; a ``coll_cutoff`` of at least coll_margin gives the exact merit."""
-        return self._pass(q, False, 0.0, coll_cutoff)[2]
+        return Terms(**self.engine.evaluate(np.ascontiguousarray(q, dtype=np.float64), float(coll_cutoff)))
+
+    def stages(self) -> list[ocp.Stage]:
+        """The stages of the last ``linearise`` with the rows added since, as ``ocp.Stage``; ``row_ids`` gets their
+        ``RowIds``."""
+        out = []
+        for t, d in enumerate(self.engine.stages()):
+            self.row_ids[t] = RowIds(*(d.pop(k) for k in ("sample", "pair", "hull", "covered")))
+            out.append(ocp.Stage(**d))
+        return out
 
     def assemble(self, q: np.ndarray, delta: float) -> tuple[list[ocp.Stage], np.ndarray, Terms]:
-        """Linearised stages at ``q`` -> (stages, second differences c (T, nv), Terms). Pairs beyond the linearisation
-        band coll_margin + COLL_NEAR get no row."""
-        return self._pass(q, True, delta, self.cfg.coll_margin + COLL_NEAR)
+        """``linearise`` -> (``stages``, second differences c (T, nv), Terms)."""
+        terms = self.linearise(q, delta)
+        return self.stages(), self.engine.second_differences(), terms
 
     # ------------------------------------------------------------------------------------------ SQP
 
     def step_qp(self, stages: list[ocp.Stage], c: np.ndarray, delta: float) -> ocp.OcpResult:
         """Solution of the step QP of ``stages`` with the second differences ``c`` at the trust region ``delta``."""
-        prob = ocp.OcpProblem(stages=stages, c=c, lam=self.lam, hinge_dof=self.hinge_dof, delta=delta)
-        return ocp.solve_step(prob)
+        return ocp.solve_step(ocp.OcpProblem(stages=stages, c=c, lam=self.lam, hinge_dof=self.hinge_dof, delta=delta))
+
+    def step(self, delta: float, soc: bool = False) -> ocp.OcpResult:
+        """Solution of the step QP of the engine's stages at the trust region ``delta``; ``soc``: of the stages of its
+        second-order correction (``Engine.correct``)."""
+        t0 = time.perf_counter()
+        dq, status, iters, pred, slope, note = self.engine.step_qp(float(delta), soc)
+        return ocp.OcpResult(dq=dq, status=status, iters=iters, time_s=time.perf_counter() - t0, note=note, pred=pred,
+                             slope=slope)
 
     def _trial(self, q: np.ndarray, dq: np.ndarray, alpha: float) -> Trial:
-        """Merit test of the step ``alpha dq`` from ``q``, restored clear of the ground. A trial with a frame of
-        ``ground_misses`` gets no merit. Collision queries stop at coll_margin, which gives every pair's exact
-        violation."""
-        q_step = kin.integrate(self.model, q, dq, alpha)
-        q_try = self.restore_ground(q_step)
-        missed = self.ground_misses(q_step, q_try)
-        if len(missed):
-            return Trial(alpha * dq, q_step, q_try, missed, None, np.inf)
-        terms_try = self.evaluate(q_try, coll_cutoff=self.cfg.coll_margin)
-        return Trial(alpha * dq, q_step, q_try, missed, terms_try, terms_try.merit(self.cfg))
+        """Merit test of the step ``alpha dq`` from ``q``, restored clear of the ground. A trial with a frame that
+        puts a ground pair under ground_margin before its root shift with no row in the QP gets no merit. Collision
+        queries stop at coll_margin, which gives every pair's exact violation."""
+        q_step, q_try, missed, terms = self.engine.trial(q, dq, float(alpha))
+        terms = None if terms is None else Terms(**terms)
+        return Trial(alpha * dq, q_step, q_try, missed, terms, np.inf if terms is None else terms.merit(self.cfg))
 
     def solve(self) -> tuple[np.ndarray, dict]:
         """Warm start (``warm.sequential_warm_start``, restored clear of the ground), then the SQP -> (q (T, nq), info).
@@ -840,7 +747,7 @@ class Solver:
         delta = DELTA_MAX
         history = []
         t0 = time.perf_counter()
-        stages, c, terms_lin = self.assemble(q, delta)
+        terms_lin = self.linearise(q, delta)
         t_asm = time.perf_counter() - t0
         terms0 = terms = terms_lin
         reason = "max_iter"
@@ -853,7 +760,7 @@ class Solver:
 
         while it < cfg.max_iter:
             it += 1
-            step = self.step_qp(stages, c, delta)
+            step = self.step(delta)
             merit = terms_lin.merit(cfg)
             crit = stationarity(step, delta)
             stationary = crit <= FTOL * abs(merit)
@@ -869,7 +776,7 @@ class Solver:
                 tr = self._trial(q, step.dq, alpha)
                 n_trials += 1
                 shift = tr.shift
-                if len(tr.missed):   # the step crossed a ground row its QP lacked: no shorter trial of it
+                if tr.missed:   # the step crossed a ground row its QP lacked: no shorter trial of it
                     break
                 if tr.merit < merit:
                     accepted = (alpha, tr)
@@ -883,8 +790,8 @@ class Solver:
                 frames = raised(tr.terms)
                 if not len(frames):
                     continue
-                soc_stages = self.correction_stages(stages, tr.q_step, tr.step, frames)
-                corr = self.step_qp(soc_stages, c, delta)
+                self.engine.correct(tr.q_step, tr.step, frames.astype(np.int64))
+                corr = self.step(delta, soc=True)
                 soc, soc_iters = "R", corr.iters
                 if corr.status != 0:
                     continue
@@ -894,21 +801,18 @@ class Solver:
                     accepted = (1.0, tr_soc)
                     soc, shift = "A", tr_soc.shift
                     break
-            missed = tr is not None and len(tr.missed) > 0
+            missed = tr is not None and tr.missed > 0
             if accepted is None and tr is not None:
                 # the ground rows the QP lacked, linearised at q; the collision rows of the shortest trial in the frames
                 # whose collision violation it raised
-                for t, (sample, hull) in tr.missed.items():
-                    self.row_ids[t] = self.add_ground_rows(stages[t], self.row_ids[t], q[t], sample, hull)
-                    n_trial_rows += len(sample) + len(hull)
-                for t in (raised(tr.terms) if tr.terms is not None else ()):
-                    _, _, C_c, l_c, pairs = self.trial_rows(t, tr.q_step[t], tr.step[t])
-                    n_trial_rows += ocp.append_coll_rows(stages[t], C_c, l_c, cfg.w_coll)
-                    self.row_ids[t] = self.row_ids[t]._replace(pair=np.concatenate([self.row_ids[t].pair, pairs]))
+                if missed:
+                    n_trial_rows += self.engine.add_missed(q)
+                if tr.terms is not None:
+                    n_trial_rows += self.engine.add_trial_rows(raised(tr.terms).astype(np.int64), tr.q_step, tr.step)
             t_ls = time.perf_counter() - t_ls
             rec = dict(iter=it, delta=delta, qp_status=step.status, qp_iters=step.iters, t_assembly=round(t_asm, 3),
                        t_qp=round(step.time_s, 3), t_linesearch=round(t_ls, 3), n_trials=n_trials,
-                       n_trial_rows=n_trial_rows, ground_miss=len(tr.missed) if tr is not None else 0,
+                       n_trial_rows=n_trial_rows, ground_miss=tr.missed if tr is not None else 0,
                        step_max=float(np.abs(step.dq).max()), shift=shift, soc=soc, soc_qp_iters=soc_iters,
                        merit_before=merit, pred=step.pred, crit=crit, qp_note=step.note,
                        **{f"lin_{k}": v for k, v in terms_lin.as_dict().items()})
@@ -941,8 +845,7 @@ class Solver:
             if it >= cfg.max_iter:
                 break
             t0 = time.perf_counter()
-            stages = soc_stages = None   # freed before the new stages exist
-            stages, c, terms_lin = self.assemble(q, delta)
+            terms_lin = self.linearise(q, delta)
             t_asm = time.perf_counter() - t0
         final = self.evaluate(q)   # every collision pair
         info = dict(
@@ -959,6 +862,7 @@ class Solver:
             n_collision_pairs=len(self.coll), n_hull_pairs=len(self.hull_box),
             n_objects=len(self.objects),
             n_gap_rows=0 if self.gap is None else sum(len(r[1]) for rows in self.gap for r in rows),
+            seconds=[round(x, 3) for x in self.engine.seconds()],
             qp_iters_total=int(sum(h["qp_iters"] + h["soc_qp_iters"] for h in history)),
             history=history, config=asdict(cfg),
         )

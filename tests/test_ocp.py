@@ -1,10 +1,10 @@
-"""The HPIPM step QPs (ocp.py): reachable hard rows, the trajectory QP against a dense reference, object reuse and
-the one-frame dense QP."""
+"""The step QPs (ocp.py): reachable hard rows, the trajectory QP against a dense reference, cold starts and the
+one-frame QP."""
 import numpy as np
 import pytest
 
 import conftest
-from roto import _core, ocp
+from roto import ocp
 
 NV = 3
 
@@ -32,16 +32,16 @@ def test_unreachable_hard_row_binds_inside_the_box():
     QP and the frame QP, and bind there against the pull of the cost to -0.1; a reachable row keeps its bound."""
     prob = _problem(l_ground=0.5)
     moved = 0.1 - ocp.ROW_INSET * 0.2
-    res = ocp.solve_step(prob, ocp.HpipmCache())
+    res = ocp.solve_step(prob)
     assert res.status == 0 and np.allclose(res.dq[:, 0], moved, atol=1e-5)
-    status, dq, _ = ocp.solve_frame_qp(prob.stages[0], prob.delta, ocp.DenseCache())
+    status, dq, _ = ocp.solve_frame_qp(prob.stages[0], prob.delta)
     assert status == 0 and abs(dq[0] - moved) < 1e-5
     assert np.array_equal(ocp.reachable(_problem(l_ground=0.05).stages[0], 0.1)[3], [0.05, 0.05])
 
 
 def test_solve_step_meets_the_ground_rows_and_the_box():
     prob = _problem()
-    res = ocp.solve_step(prob, ocp.HpipmCache())
+    res = ocp.solve_step(prob)
     assert res.status == 0
     assert np.all(res.dq[:, 0] >= -1e-6)            # ground rows C dq >= 0
     assert np.all(np.abs(res.dq) <= prob.delta + 1e-6)
@@ -51,7 +51,7 @@ def test_solve_step_meets_the_velocity_rows():
     """A pull of the last frame far past the velocity rows: every hinge step stays within them."""
     prob = _problem(nf=(0, 0, 0, 0), ni=(0, 0, 0, 0), delta=1.0, vel=0.1)
     prob.stages[-1].g = np.full(NV, -50.0)
-    res = ocp.solve_step(prob, ocp.HpipmCache())
+    res = ocp.solve_step(prob)
     assert res.status == 0
     v = np.diff(res.dq, axis=0)
     assert np.all(np.abs(v) <= 0.1 + 1e-6)
@@ -79,7 +79,7 @@ def _pull_problem(g0, lb=-1.0, ub=1.0, delta=1.0, row=None):
 def test_frame_qp_lam_hard_is_the_largest_hard_multiplier(case, expected):
     """The one-frame QP of stage 0 of the pull problems: the multipliers of its ground rows and box sides."""
     prob = _pull_problem(**case)
-    status, _, lam = ocp.solve_frame_qp(prob.stages[0], prob.delta, ocp.DenseCache())
+    status, _, lam = ocp.solve_frame_qp(prob.stages[0], prob.delta)
     assert status == 0
     assert abs(lam - expected) < 1e-3
 
@@ -95,26 +95,22 @@ def _collision_problem(ni_mid: int):
     return ocp.OcpProblem(stages=stages, c=np.zeros((T, NV)), lam=np.ones(NV), hinge_dof=np.arange(NV), delta=0.1)
 
 
-def test_reused_objects_solve_the_same_qp_as_new_ones():
-    """Objects of unchanged dimensions are reused with the new data and give the same step as new objects."""
-    fresh = ocp.solve_step(_collision_problem(3), ocp.HpipmCache())
-    cache = ocp.HpipmCache()
+def test_a_solve_does_not_depend_on_the_solves_before_it():
+    """Every solve starts cold: a QP solved again after a QP of the same dimensions with other data, and after a QP of
+    other dimensions, gives the step and the iteration count of its first solve, bit for bit."""
+    fresh = ocp.solve_step(_collision_problem(3))
     other = _collision_problem(3)
     other.stages[1].l_coll = np.array([-0.5, -0.5, -0.5])
-    ocp.solve_step(other, cache)
-    reused = ocp.solve_step(_collision_problem(3), cache)
-    assert cache.n_build == 1                         # same dimensions: the objects are reused
-    assert fresh.status == 0 and reused.status == 0
+    assert np.abs(ocp.solve_step(other).dq - fresh.dq).max() > 1e-2   # other data: another step
+    again = ocp.solve_step(_collision_problem(3))
+    assert fresh.status == 0 and again.status == 0
     assert abs(fresh.dq[1, 1] - 0.05) < 1e-3          # w 1e2 against H 100: the binding rows hold
-    assert np.abs(reused.dq - fresh.dq).max() < 1e-9
-    small = ocp.solve_step(_collision_problem(1), cache)
-    assert cache.n_build == 2                         # other dimensions: new objects in the larger QP's memory
-    assert np.array_equal(small.dq, ocp.solve_step(_collision_problem(1), ocp.HpipmCache()).dq)
-
-
-def test_ocp_qp_refuses_a_call_before_build():
-    with pytest.raises(ValueError, match="build"):
-        _core.OcpQp().solve()
+    assert again.dq.tobytes() == fresh.dq.tobytes() and again.iters == fresh.iters
+    small = ocp.solve_step(_collision_problem(1))     # other dimensions; its one row is slack: the zero step
+    assert small.status == 0 and np.abs(small.dq).max() < 1e-3
+    after = ocp.solve_step(_collision_problem(3))
+    assert after.dq.tobytes() == fresh.dq.tobytes() and after.iters == fresh.iters
+    assert ocp.solve_step(_collision_problem(1)).dq.tobytes() == small.dq.tobytes()
 
 
 def _random_problem(T=10, nv=5, seed=0, with_contacts=True):
@@ -164,7 +160,7 @@ def test_dense_gradient_is_the_linear_term_of_the_dense_reference(with_contacts)
 
 
 def test_step_is_the_dense_minimiser():
-    """Inside a loose box and without rows the HPIPM step is the dense Newton step -H^-1 g."""
+    """Inside a loose box and without rows the step is the dense Newton step -H^-1 g."""
     prob = _random_problem(T=6, nv=4, seed=1)
     prob.delta = 1e3
     for st in prob.stages:
@@ -172,14 +168,14 @@ def test_step_is_the_dense_minimiser():
         st.lb, st.ub = np.full(prob.nv, -1e3), np.full(prob.nv, 1e3)
     H, g = _dense_reference(prob)
     z = -np.linalg.solve(H, g)
-    res = ocp.solve_step(prob, ocp.HpipmCache())
+    res = ocp.solve_step(prob)
     assert res.status == 0
     assert np.abs(res.dq.ravel() - z).max() <= 1e-4 * max(1.0, np.abs(z).max())
 
 
 def test_model_decrease_is_the_qp_objective_and_the_step_minimises_it():
     """model_decrease equals the dense QP objective (stage costs, second differences, contact model and L1 rows) at
-    the step and at random points, and the HPIPM step decreases it at least as much as any fraction of it (all
+    the step and at random points, and the step decreases it at least as much as any fraction of it (all
     feasible, as the zero step and the step are)."""
     prob = _random_problem(T=8, nv=4, seed=2)
     rng = np.random.default_rng(5)
@@ -196,7 +192,7 @@ def test_model_decrease_is_the_qp_objective_and_the_step_minimises_it():
             l1 += st.w_coll @ (np.maximum(st.l_coll - st.C_coll @ dq[t], 0.0) - np.maximum(st.l_coll, 0.0))
         return -(0.5 * z @ H @ z + g @ z + l1)
 
-    res = ocp.solve_step(prob, ocp.HpipmCache())
+    res = ocp.solve_step(prob)
     assert res.status == 0 and res.pred > 0.0
     assert res.pred == pytest.approx(dense(res.dq.ravel()), rel=1e-9)
     for _ in range(3):
@@ -212,13 +208,13 @@ def test_slope_is_the_derivative_of_the_predicted_decrease():
     prob = _random_problem(T=6, nv=4, seed=3)
     for st in prob.stages:
         st.lb, st.ub = np.full(prob.nv, -10.0), np.full(prob.nv, 10.0)
-    res = ocp.solve_step(prob, ocp.HpipmCache())
+    res = ocp.solve_step(prob)
     assert res.status == 0 and res.slope > 0.0
     h = 1e-4 * prob.delta
     pred = []
     for d in (prob.delta - h, prob.delta + h):
         prob.delta = d
-        pred.append(ocp.solve_step(prob, ocp.HpipmCache()).pred)
+        pred.append(ocp.solve_step(prob).pred)
     assert (pred[1] - pred[0]) / (2 * h) == pytest.approx(res.slope, rel=1e-3)
 
 
@@ -227,13 +223,12 @@ def test_soft_rows_hold_by_their_own_weight():
     weight exceeds its multiplier (0.5), so dq_0 stops at 0.1 and dq_1 reaches 0.5, in the frame QP and the OCP QP."""
     rows = dict(C_coll=np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]), l_coll=np.array([0.5, 0.5]),
                 w_coll=np.array([0.1, 10.0]))
-    status, dq, _ = ocp.solve_frame_qp(_stage(**rows), 1.0, ocp.DenseCache())
+    status, dq, _ = ocp.solve_frame_qp(_stage(**rows), 1.0)
     assert status == 0
     assert dq[:2] == pytest.approx([0.1, 0.5], abs=1e-4)
     stages = [_stage(vel_lo=np.full(NV, -2.0), vel_hi=np.full(NV, 2.0), **rows), _stage()]
     res = ocp.solve_step(ocp.OcpProblem(stages=stages, c=np.zeros((2, NV)), lam=np.zeros(NV), hinge_dof=np.arange(NV),
-                                        delta=1.0),
-                         ocp.HpipmCache())
+                                        delta=1.0))
     assert res.status == 0
     assert res.dq[0, :2] == pytest.approx([0.1, 0.5], abs=1e-4)
 
@@ -243,7 +238,7 @@ def test_frame_qp_box_ground_and_soft_rows():
     st = ocp.Stage(H=np.eye(NV), g=-np.array([1.0, -1.0, 0.5]), lb=np.full(NV, -np.inf), ub=np.full(NV, np.inf),
                    C_ground=np.array([[1.0, 1.0, 0.0]]), l_ground=np.array([0.2]),
                    C_coll=np.array([[0.0, 0.0, -1.0]]), l_coll=np.array([-0.1]), w_coll=np.array([100.0]))
-    status, dq, _ = ocp.solve_frame_qp(st, 0.8, ocp.DenseCache())
+    status, dq, _ = ocp.solve_frame_qp(st, 0.8)
     assert status == 0
     assert dq[0] + dq[1] >= 0.2 - 1e-6
     assert np.all(np.abs(dq) <= 0.8 + 1e-9)
@@ -259,9 +254,9 @@ def test_tendon_rows_clip_the_frame_qp():
     """A pull to dq = (0.8, 0.8, 0): without the tendon row the frame QP reaches it, with it dq[0] + dq[1] = 1 and the
     row's multiplier 0.3 is lam_hard."""
     free = _stage(g=np.array([-0.8, -0.8, 0.0]))
-    status, dq, _ = ocp.solve_frame_qp(free, 1.0, ocp.DenseCache())
+    status, dq, _ = ocp.solve_frame_qp(free, 1.0)
     assert status == 0 and np.allclose(dq, [0.8, 0.8, 0.0], atol=1e-4)
-    status, dq, lam = ocp.solve_frame_qp(ocp.Stage(**{**free.__dict__, **TENDON}), 1.0, ocp.DenseCache())
+    status, dq, lam = ocp.solve_frame_qp(ocp.Stage(**{**free.__dict__, **TENDON}), 1.0)
     assert status == 0 and np.allclose(dq, [0.5, 0.5, 0.0], atol=1e-4) and abs(lam - 0.3) < 1e-3
 
 
@@ -270,23 +265,24 @@ def test_tendon_rows_clip_the_trajectory_qp():
     prob = _problem(nf=(0, 0, 0, 0), ni=(0, 0, 0, 0), delta=1.0, vel=1.0)
     for st in prob.stages:
         st.g = np.array([-0.8, -0.8, 0.0])
-    assert np.all(ocp.solve_step(prob, ocp.HpipmCache()).dq[:, :2].sum(axis=1) > 1.5)
+    assert np.all(ocp.solve_step(prob).dq[:, :2].sum(axis=1) > 1.5)
     for st in prob.stages:
         st.C_ten, st.l_ten = TENDON["C_ten"], TENDON["l_ten"]
-    res = ocp.solve_step(prob, ocp.HpipmCache())
+    res = ocp.solve_step(prob)
     assert res.status == 0 and np.allclose(res.dq[:, :2].sum(axis=1), 1.0, atol=1e-4)
 
 
-def test_a_stage_without_tendon_rows_builds_the_same_qp():
-    """Empty tendon rows leave the hard rows the ground rows (the same arrays) and the step bit for bit."""
+def test_a_stage_with_empty_tendon_rows_gives_the_same_qp():
+    """Empty tendon rows leave the hard rows the ground rows (the same arrays) and the step bit for bit, in the
+    trajectory QP and the frame QP."""
     prob = _problem()
-    base = ocp.solve_step(prob, ocp.HpipmCache())
-    frame = ocp.solve_frame_qp(prob.stages[0], prob.delta, ocp.DenseCache())
+    base = ocp.solve_step(prob)
+    frame = ocp.solve_frame_qp(prob.stages[0], prob.delta)
     for st in prob.stages:
         st.C_ten, st.l_ten = np.zeros((0, NV)), np.zeros(0)
         C, lo = st.hard()
         assert C is st.C_ground and lo is st.l_ground
-    again = ocp.solve_step(prob, ocp.HpipmCache())
+    again = ocp.solve_step(prob)
     assert again.dq.tobytes() == base.dq.tobytes() and again.iters == base.iters
-    status, dq, lam = ocp.solve_frame_qp(prob.stages[0], prob.delta, ocp.DenseCache())
+    status, dq, lam = ocp.solve_frame_qp(prob.stages[0], prob.delta)
     assert status == frame[0] and dq.tobytes() == frame[1].tobytes() and lam == frame[2]

@@ -305,7 +305,7 @@ def sequential_warm_start(solver: Solver) -> tuple[np.ndarray, dict]:
     picked from the pass in time order, the reverse pass and the locked pass; ``ground_frames`` and ``ground_left``
     the frames ``repair_ground`` re-solves and those it leaves in violation."""
     t0, T, e = time.perf_counter(), solver.T, solver.engine
-    e.qp_counts()
+    e.qp_counts(), e.seconds()
     # 0 in time order, 1 reverse, 2 locked; the first two run at once
     passes = dict(enumerate(e.sequential([pass_job(solver, step) for step in ((1, -1) if T > 1 else (1,))])))
     intervals = locked_intervals(solver)
@@ -317,11 +317,12 @@ def sequential_warm_start(solver: Solver) -> tuple[np.ndarray, dict]:
     pick = pick_passes(solver, cand)
     q, n_ground, n_left = repair_ground(solver, blend(solver, cand, pick))
     n_solves, n_failed, qp_iters = e.qp_counts()
+    seconds = [round(x, 3) for x in e.seconds()]
     iters, hard, coll = (np.stack([p[k] for p in passes.values()])[pick, np.arange(T)] for k in (1, 2, 3))
     wall = time.perf_counter() - t0
     return q, dict(time_s=round(wall, 2), s_per_frame=round(wall / T, 4), iters_frame0=int(iters[0]),
                    iters_mean=float(iters[1:].mean()) if T > 1 else 0.0, iters_max=int(iters.max()),
-                   qp_solves=n_solves, qp_failed=n_failed, qp_iters_total=qp_iters,
+                   qp_solves=n_solves, qp_failed=n_failed, qp_iters_total=qp_iters, seconds=seconds,
                    hard_max=float(hard.max()), coll_max=float(coll.max()), n_coll_frames=int((coll > 0).sum()),
                    n_pick=np.bincount(np.array(list(passes))[pick], minlength=3).tolist(),
                    ground_frames=n_ground, ground_left=n_left)
