@@ -41,6 +41,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   on one thread per 64 frames.
 - `collision.tree_pairs` and `retarget.qa.hull_points` are computed once per model object (`kin.per_model`), with
   read-only arrays.
+- The locked pass of the warm start runs with the other two: it follows the pass in time order and starts at the
+  frame where that pass leaves a locked interval (`warm.follow_job`). On 16 threads the warm start of a 5283-frame
+  clip takes 3.4 s against 6.4 s; every result keeps its bits.
 
 ## [0.1.0] - 2026-12-07
 

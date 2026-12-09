@@ -179,7 +179,9 @@ bind-pose angle of the middle hinge to the nearest singular angle in the range o
 chain whose bind pose is within 1e-3 rad of a singular angle has none. The third pass holds every middle hinge to its
 locked interval; the bound is part of that pass only. It takes the frames of the pass in time order before the first
 frame at which that pass leaves a locked interval, and solves from that frame on. A pass in time order that leaves no
-locked interval stands for the third pass too.
+locked interval stands for the third pass too. The three passes run at once on their own threads: the third starts
+as soon as the pass in time order has solved the frame at which it leaves (`Engine.sequential`), or at once when that
+is the first frame.
 
 A pass keeps the branch of its first frame to the far end of the clip, where that branch can end at a joint limit.
 The warm start takes each frame from one pass: of the trajectories made this way, the one of least pick merit. The

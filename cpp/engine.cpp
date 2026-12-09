@@ -4,10 +4,14 @@
 // bindings of the step QP (qp.hpp), the hull distance (hull.hpp) and the pair distances by themselves.
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <memory>
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <vector>
 
@@ -636,30 +640,76 @@ class Engine {
     return arr(q.data(), {size_t(q.size())});
   }
 
-  // warm.sequential_pass for every job (step, lo, hi, q (T, nq), steps (T), hard (T), coll (T), n_head), at once: the
-  // frames after the first n_head (at least one) of each pass -> per job (q, steps, hard, coll).
+  // warm.sequential_pass for every job (step, lo, hi, q (T, nq), steps (T), hard (T), coll (T), n_head[, follow,
+  // mid]), at once: the frames after the first n_head (at least one) of each pass -> per job (q, steps, hard, coll).
+  // A job with follow = k (warm.follow_job) takes the frames of the earlier job k, a pass in time order, before the
+  // first one whose hinges mid leave the job's [lo, hi] (warm.shared_frames; at least the first frame holds them) as
+  // soon as job k has solved that frame, and solves the frames after them, while job k runs on: per job it returns
+  // (q, steps, hard, coll, the frames it took), and solves no frame when every frame of job k holds the hinges.
   nb::list sequential(nb::list jobs) {
     struct Job {
       int step, n_head;
       std::vector<double> lo, hi, q, hard, coll;
       VecI iters;
+      int follow = -1;
+      VecI mid;
+      long shared = 0;
     };
     std::vector<Job> js;
     for (nb::handle h : jobs) {
       nb::tuple j = nb::cast<nb::tuple>(h);
       js.push_back({nb::cast<int>(j[0]), nb::cast<int>(j[7]), vec<double>(j[1]), vec<double>(j[2]), vec<double>(j[3]),
                     vec<double>(j[5]), vec<double>(j[6]), vec<int64_t>(j[4])});
+      if (j.size() > 8) js.back().follow = nb::cast<int>(j[8]), js.back().mid = vec<int64_t>(j[9]);
     }
     const long T = T_, nq = m_->nq;
-    while (wcache_.size() < js.size()) wcache_.emplace_back(size_t(T_));
+    const size_t n = js.size();
+    for (size_t k = 0; k < n; k++) {
+      const int f = js[k].follow;
+      if (f >= 0 && (size_t(f) >= k || js[size_t(f)].step != 1 || js[size_t(f)].follow >= 0 || js[k].step != 1))
+        throw nb::value_error("Engine.sequential: a job follows an earlier pass in time order");
+    }
+    while (wcache_.size() < n) wcache_.emplace_back(size_t(T_));
+    // per job the frames in place, in the order of its pass: a follower reads those of its leader. A job ends at T,
+    // also on an error, so no follower waits on it.
+    std::unique_ptr<std::atomic<long>[]> done(new std::atomic<long>[n]);
+    for (size_t k = 0; k < n; k++) done[k].store(std::max(js[k].n_head, 1));
+    std::atomic<bool> failed{false};
     std::string error;
     {
       nb::gil_scoped_release release;
-#pragma omp parallel for schedule(static, 1) num_threads(std::min(int(js.size()), threads_))
-      for (size_t k = 0; k < js.size(); k++) try {
+      // round robin over the threads: a leader runs before its follower or at the same time, on another thread
+#pragma omp parallel for schedule(static, 1) num_threads(std::min(int(n), threads_))
+      for (size_t k = 0; k < n; k++) {
+        try {
           Job &j = js[k];
+          long first = std::max(j.n_head, 1);
+          if (j.follow >= 0) {
+            const Job &L = js[size_t(j.follow)];
+            auto holds = [&](long t) {
+              for (int64_t h : j.mid) {
+                const double v = L.q[size_t(t * nq + hinge_q_[size_t(h)])];
+                if (v < j.lo[size_t(h)] || v > j.hi[size_t(h)]) return false;
+              }
+              return true;
+            };
+            long s = 0;
+            for (;;) {
+              const long ready = done[size_t(j.follow)].load(std::memory_order_acquire);
+              while (s < ready && holds(s)) s++;
+              if (s < ready || ready >= T || failed.load()) break;
+              std::this_thread::sleep_for(std::chrono::microseconds(20));
+            }
+            if (s == 0 && !failed.load()) throw std::invalid_argument("Engine.sequential: the first frame leaves mid");
+            j.shared = s;
+            std::copy_n(L.q.data(), size_t(s * nq), j.q.data());
+            std::copy_n(L.iters.data(), size_t(s), j.iters.data());
+            std::copy_n(L.hard.data(), size_t(s), j.hard.data());
+            std::copy_n(L.coll.data(), size_t(s), j.coll.data());
+            first = failed.load() ? T : s;
+          }
           Ctx &c = ctx_[size_t(omp_get_thread_num())];
-          for (long i = std::max(j.n_head, 1); i < T; i++) {
+          for (long i = first; i < T; i++) {
             const long t = j.step == 1 ? i : T - 1 - i;
             Prob P{int(t), w_coll_, k_.warm_vel, {}, j.lo.data(), j.hi.data(), &wcache_[k][size_t(t)]};
             P.sides.push_back(side(c, int(t), j.step, j.q.data() + (t - j.step) * nq,
@@ -669,17 +719,24 @@ class Engine {
             const Merit M = solve(c, P, q, k_.warm_iter, it);
             std::copy_n(q.data(), nq, j.q.data() + t * nq);
             j.iters[size_t(t)] = it, j.hard[size_t(t)] = M.hard_max, j.coll[size_t(t)] = M.coll;
+            done[k].store(i + 1, std::memory_order_release);
           }
         } catch (const std::exception &e) {
+          failed.store(true);
 #pragma omp critical
           error = e.what();
         }
+        done[k].store(T, std::memory_order_release);
+      }
     }
     if (!error.empty()) throw std::runtime_error(error);
     nb::list out;
-    for (Job &j : js)
-      out.append(nb::make_tuple(arr(j.q.data(), {size_t(T), size_t(nq)}), to_array(j.iters, {size_t(T)}),
-                                to_array(j.hard, {size_t(T)}), to_array(j.coll, {size_t(T)})));
+    for (Job &j : js) {
+      auto q = arr(j.q.data(), {size_t(T), size_t(nq)});
+      auto iters = to_array(j.iters, {size_t(T)});
+      auto hard = to_array(j.hard, {size_t(T)}), coll = to_array(j.coll, {size_t(T)});
+      out.append(j.follow >= 0 ? nb::make_tuple(q, iters, hard, coll, j.shared) : nb::make_tuple(q, iters, hard, coll));
+    }
     return out;
   }
 

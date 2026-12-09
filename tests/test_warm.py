@@ -205,19 +205,39 @@ def test_the_locked_pass_takes_the_frames_before_the_far_branch(far, back):
     assert np.all(q_locked[:, hq] >= locked.hinge_lo - 1e-9) and np.all(q_locked[:, hq] <= locked.hinge_hi + 1e-9)
 
 
+class _Spy:
+    """An engine that keeps what each ``sequential`` call returns."""
+
+    def __init__(self, engine):
+        self.engine, self.calls = engine, []
+
+    def sequential(self, jobs):
+        self.calls.append(self.engine.sequential(jobs))
+        return self.calls[-1]
+
+    def __getattr__(self, name):
+        return getattr(self.engine, name)
+
+
 def test_the_warm_start_blends_the_pick_among_its_passes(far, back, monkeypatch):
-    """The warm start equals the blend of the pick among the pass in time order, the reverse pass and the locked pass
-    solved after the shared frames. A clip that ends before the far branch has no locked pass."""
+    """The warm start equals, to the bit, the blend of the pick among the pass in time order, the reverse pass and the
+    locked pass solved after the shared frames, each solved alone: the locked pass, which follows the pass in time
+    order, takes its first n frames. A clip that ends before the far branch has no locked pass: it takes every
+    frame."""
     solver, *passes, n = back
     cand = np.stack([p[0] for p in passes])
     pick = warm.pick_passes(solver, cand)
-    heads, real = [], warm.pass_job   # per pass of a warm start: (head, n_head), or () without a head
-    monkeypatch.setattr(warm, "pass_job", lambda *a: heads.append(a[2:]) or real(*a))
+    monkeypatch.setattr(solver, "engine", _Spy(solver.engine))
     q, info = warm.sequential_warm_start(solver)
     assert np.array_equal(q, warm.blend(solver, cand, pick))
     assert info["n_pick"] == np.bincount(pick, minlength=3).tolist()
-    warm.sequential_warm_start(posed_solver(far[1][:3:-1]))
-    assert [len(h) and h[1] for h in heads] == [0, 0, n, 0, 0]
+    (out,) = solver.engine.calls
+    assert len(out) == 3 and out[2][4] == n
+    short = posed_solver(far[1][:3:-1])
+    short.engine = _Spy(short.engine)
+    q, info = warm.sequential_warm_start(short)
+    (out,) = short.engine.calls
+    assert len(out) == 3 and out[2][4] == short.T and len(info["n_pick"]) == 3 and info["n_pick"][2] == 0
 
 
 def test_the_reverse_pass_is_the_pass_in_time_order_of_the_clip_in_reverse(far, back):

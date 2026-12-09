@@ -148,6 +148,16 @@ def pass_job(solver: Solver, step: int, head: tuple[np.ndarray, ...] | None = No
     return step, solver.hinge_lo, solver.hinge_hi, q, iters, hard, coll, max(n_head, 1)
 
 
+def follow_job(locked: Solver, intervals: list[tuple[int, float, float]]) -> tuple:
+    """The locked pass (``lock_chains``) as a job of ``Engine.sequential`` that follows the pass in time order, its
+    first job: it takes that pass's frames before the first one outside a locked interval of ``intervals``
+    (``shared_frames``, at least one), once that pass has solved it, and solves the frames after them."""
+    T, nq = locked.T, locked.model.nq
+    mid = np.array([i for i, _, _ in intervals], dtype=np.int64)
+    return (1, locked.hinge_lo, locked.hinge_hi, np.zeros((T, nq)), np.zeros(T, dtype=np.int64), np.zeros(T),
+            np.zeros(T), 1, 0, mid)
+
+
 def sequential_pass(solver: Solver, step: int, head: tuple[np.ndarray, ...] | None = None,
                     n_head: int = 0) -> tuple[np.ndarray, ...]:
     """The pass of ``pass_job`` alone."""
@@ -299,20 +309,26 @@ def sequential_warm_start(solver: Solver) -> tuple[np.ndarray, dict]:
     """Warm start of the trajectory SQP -> (q (T, nq), info): the passes (``sequential_pass``) in time order, in
     reverse (not in a one-frame clip) and on the bind pose's branch of every two-branch chain (``lock_chains``), then
     ``pick_passes``, ``blend`` and ``repair_ground``. The locked pass takes the frames of the pass in time order before
-    the first one outside a locked interval (``shared_frames``); without such a frame that pass stands for it.
+    the first one outside a locked interval (``shared_frames``); without such a frame that pass stands for it. The
+    three run at once: the locked pass follows the pass in time order (``follow_job``), or, when its first frame is
+    outside, starts on its own.
 
     info: the iteration and violation entries are those of the pass picked at each frame; ``n_pick`` counts the frames
     picked from the pass in time order, the reverse pass and the locked pass; ``ground_frames`` and ``ground_left``
     the frames ``repair_ground`` re-solves and those it leaves in violation."""
     t0, T, e = time.perf_counter(), solver.T, solver.engine
     e.qp_counts(), e.seconds()
-    # 0 in time order, 1 reverse, 2 locked; the first two run at once
-    passes = dict(enumerate(e.sequential([pass_job(solver, step) for step in ((1, -1) if T > 1 else (1,))])))
+    # 0 in time order, 1 reverse, 2 locked
+    jobs = [pass_job(solver, step) for step in ((1, -1) if T > 1 else (1,))]
     intervals = locked_intervals(solver)
-    locked = lock_chains(solver, intervals)
-    n_shared = shared_frames(locked, intervals, passes[0][0])
-    if n_shared < T:
-        passes[2] = e.sequential([pass_job(locked, 1, passes[0], n_shared)])[0]
+    if intervals:
+        locked = lock_chains(solver, intervals)
+        own = shared_frames(locked, intervals, jobs[0][3][:1]) == 0   # the first frame is outside: no frame shared
+        jobs.append(pass_job(locked, 1) if own else follow_job(locked, intervals))
+    out = e.sequential(jobs)
+    passes = dict(enumerate(r[:4] for r in out[:2 if T > 1 else 1]))
+    if intervals and (len(out[-1]) == 4 or out[-1][4] < T):
+        passes[2] = out[-1][:4]
     cand = np.stack([p[0] for p in passes.values()])
     pick = pick_passes(solver, cand)
     q, n_ground, n_left = repair_ground(solver, blend(solver, cand, pick))
