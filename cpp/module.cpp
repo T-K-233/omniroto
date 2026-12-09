@@ -1,5 +1,3 @@
-// roto._core: point kernels of kin and ground (arithmetic in numpy's order, fp.hpp), and the bindings of the other
-// sources (bind.hpp).
 #include <algorithm>
 #include <cmath>
 
@@ -7,12 +5,10 @@
 #include "fp.hpp"
 
 namespace {
-
 using roto::In, roto::Ints, roto::Out, roto::Stack;
 using roto::check_range;
 using Boxes = In<-1, 6>;
 
-// kin.point_offsets: R_b p of each point -> (N, 3), einsum "nij,nj->ni" over the body orientations xmat (nbody, 3, 3).
 Out point_offsets(Stack xmat, Ints bids, In<-1, 3> local) {
   size_t n = local.shape(0);
   if (bids.shape(0) != n || xmat.shape(1) != 3 || xmat.shape(2) != 3)
@@ -26,10 +22,6 @@ Out point_offsets(Stack xmat, Ints bids, In<-1, 3> local) {
   return out;
 }
 
-// Signed distance d of the point p to the box b (lo x, y, z, then hi x, y, z; a bound may be infinite) and its unit
-// gradient g. The excess of an axis is the larger of lo - p and p - hi. Inside the box or over a face (at most one
-// positive excess), d is the largest excess and g the outward normal of its face; over an edge or a corner, d is the
-// norm of the positive excesses and g points from the nearest point of the box to p.
 void box_distance(const double *p, const double *b, double &d, double *g) {
   double e[3];
   bool up[3];
@@ -55,8 +47,6 @@ void box_distance(const double *p, const double *b, double &d, double *g) {
     if (e[k] > 0.0) g[k] = (up[k] ? e[k] : -e[k]) / d;
 }
 
-// ground.distance and ground.normal of points x (n, 3) to the boxes (P, 6) -> (d (n,), g (n, 3)): the least box
-// distance and its unit gradient, from the first box on a tie.
 nb::tuple ground_distance(Boxes boxes, In<-1, 3> x) {
   size_t n = x.shape(0), P = boxes.shape(0);
   if (!P) throw nb::value_error("ground_distance: no box");
@@ -75,7 +65,7 @@ nb::tuple ground_distance(Boxes boxes, In<-1, 3> x) {
   return nb::make_tuple(d, g);
 }
 
-}  // namespace
+}
 
 NB_MODULE(_core, m) {
   using nb::arg;
@@ -84,3 +74,4 @@ NB_MODULE(_core, m) {
   bind_bvh(m);
   bind_engine(m);
 }
+

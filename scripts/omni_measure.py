@@ -1,13 +1,3 @@
-"""Measure the output of another retargeter on a clip of the object study, with the measures of omni_run.py.
-
-    python scripts/omni_measure.py body19 INPUT.npz QPOS.npz OUT.json --start 10 --end 22 --meshes meshes.json:hiphi
-
-QPOS.npz holds ``qpos`` (T, nq) on roto's robot model at 30 fps, frame k at the time of frame k of the roto clip, in
-the scaled world of the roto clip (``body19.load_clip``): the same objects at the same poses. ``export`` writes that
-scaled scene for the other tool:
-
-    python scripts/omni_measure.py export INPUT.npz SCENE.npz --start 10 --end 22 --meshes meshes.json:hiphi
-"""
 import argparse
 import json
 import sys
@@ -27,7 +17,6 @@ from roto.retarget.clip import clip_robot  # noqa: E402
 
 
 def export(args, clip, robot) -> None:
-    """The scaled scene of ``clip``: the 19 bodies and the objects in the world of the roto clip, at 30 fps."""
     with np.load(args.input) as z:
         data = {k: z[k] for k in z.files}
     lo, hi = clip.info["window"]
@@ -63,7 +52,7 @@ def main() -> None:
                             None if not args.kinds else tuple(args.kinds.split(",")))
     if args.kind == "export":
         return export(args, clip, robot)
-    if Path(args.qpos).is_dir():   # a folder of outputs named by the clip
+    if Path(args.qpos).is_dir():
         args.qpos = str(Path(args.qpos) / f"{clip.name}.npz")
     with np.load(args.qpos) as z:
         q = z["qpos"].astype(np.float64)
@@ -71,7 +60,7 @@ def main() -> None:
     T = min(len(q), len(clip.source.targets))
     if abs(len(q) - len(clip.source.targets)) > 2:
         raise ValueError(f"{args.qpos}: {len(q)} frames, the clip has {len(clip.source.targets)}")
-    if T < len(clip.source.targets):   # a tool that drops the last frames: measure the frames it has
+    if T < len(clip.source.targets):
         src = clip.source
         from dataclasses import replace
         clip = replace(clip, source=replace(src, targets=src.targets[:T], normal_targets=src.normal_targets[:T],

@@ -41,16 +41,12 @@ from build_retarget_slots import bind_fk, floor_fields, read_mjcf  # noqa: E402
 from roto.hull import closest_on_triangles  # noqa: E402
 from roto.kin import mesh_vertices, visual_meshes  # noqa: E402
 
-HULLS = ("left_hand", "right_hand")   # the hull mesh and collision geom of the LEFT and RIGHT hand bodies
+HULLS = ("left_hand", "right_hand")
 
 
 def to_hull_surface(p: np.ndarray, hull: ConvexHull) -> tuple[np.ndarray, np.ndarray]:
-    """(point (n, 3), outward unit normal (n, 3)) of the nearest point on the surface of the convex hull ``hull`` to
-    each point p (n, 3): outside the hull the closest point of its triangles, with the normal along the offset; inside,
-    the projection onto the plane of the nearest facet (it lies on that facet), with the facet normal; a point on the
-    surface to round-off counts as inside."""
     n, off = hull.equations[:, :3], hull.equations[:, 3]
-    s = p @ n.T + off                     # (n, F) signed distances to the facet planes, <= 0 inside
+    s = p @ n.T + off
     out = s.max(axis=1) > 1e-12
     q, nrm = np.empty_like(p), np.empty_like(p)
     k = s.argmax(axis=1)
@@ -58,8 +54,8 @@ def to_hull_surface(p: np.ndarray, hull: ConvexHull) -> tuple[np.ndarray, np.nda
     nrm[~out] = n[k[~out]]
     if out.any():
         tri = hull.points[hull.simplices]
-        cp = closest_on_triangles(p[out][:, None], tri[:, 0], tri[:, 1], tri[:, 2])   # (n, F, 3)
-        near = np.linalg.norm(cp - p[out][:, None], axis=2).argmin(axis=1)   # the lowest index among equal distances
+        cp = closest_on_triangles(p[out][:, None], tri[:, 0], tri[:, 1], tri[:, 2])
+        near = np.linalg.norm(cp - p[out][:, None], axis=2).argmin(axis=1)
         q[out] = cp[np.arange(len(cp)), near]
         off_ = p[out] - q[out]
         nrm[out] = off_ / np.linalg.norm(off_, axis=1, keepdims=True)
@@ -67,7 +63,6 @@ def to_hull_surface(p: np.ndarray, hull: ConvexHull) -> tuple[np.ndarray, np.nda
 
 
 def hand_geometry(model: mujoco.MjModel, b: int):
-    """(weld group body ids, hand visual geoms, {geom: vertices in the frame of body b}) of hand body b."""
     data = mujoco.MjData(model)
     mujoco.mj_kinematics(model, data)
     group = [x for x in range(model.nbody) if model.body_weldid[x] == model.body_weldid[b]]
@@ -82,21 +77,18 @@ def hand_geometry(model: mujoco.MjModel, b: int):
 
 
 def hull_vertices(model: mujoco.MjModel, g: int) -> np.ndarray:
-    """(n, 3) vertices of the mesh geom ``g`` in the frame of its body."""
     R = np.zeros(9)
     mujoco.mju_quat2Mat(R, model.geom_quat[g])
     return mesh_vertices(model, g) @ R.reshape(3, 3).T + model.geom_pos[g]
 
 
 def hull_geom(model: mujoco.MjModel, hname: str) -> int:
-    """The first geom of the hull mesh ``hname``."""
     mid = model.mesh(hname).id
     return next(g for g in range(model.ngeom)
                 if model.geom_type[g] == mujoco.mjtGeom.mjGEOM_MESH and model.geom_dataid[g] == mid)
 
 
 def is_visual(el: ET.Element) -> bool:
-    """Whether a geom element of these MJCFs is visual: class visual, or contype and conaffinity 0."""
     return el.get("class") == "visual" or (el.get("contype") == "0" and el.get("conaffinity") == "0")
 
 
@@ -113,7 +105,7 @@ def main() -> None:
     slots = dict(np.load(d / "retarget_slots.npz"))
     xml = d / str(slots["model_file"])
     model = mujoco.MjModel.from_xml_path(str(xml))
-    head, root = read_mjcf(xml)   # head: the header comment before the root element
+    head, root = read_mjcf(xml)
     bodies = {el.get("name"): el for el in root.iter("body")}
     asset = root.find("asset")
     hulls = {}
@@ -121,7 +113,7 @@ def main() -> None:
     for name, hname in zip(args.hand_bodies, HULLS):
         b = model.body(name).id
         hulls[name] = hname
-        if mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_MESH, hname) >= 0:   # the model has the hull
+        if mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_MESH, hname) >= 0:
             continue
         edited = True
         group, geoms, verts = hand_geometry(model, b)
@@ -130,7 +122,6 @@ def main() -> None:
         dropped_meshes = {mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_MESH, model.geom_dataid[g]) for g in geoms}
         print(f"{name}: hull of {sorted(dropped_meshes)}: {len(hull.vertices)} vertices, extent "
               f"{np.round(1000 * ext, 1)} mm in the body frame, volume {1e6 * hull.volume:.1f} cm^3")
-        # drop the weld group's hand meshes and the hand body's collision geoms; add the hull as visual and collision
         hand_el = bodies[name]
         vis_attr = col_attr = None
         for bel in [bodies[model.body(x).name] for x in group]:
@@ -156,16 +147,15 @@ def main() -> None:
             hand_el.insert(ref + k, el)
     if edited:
         xml.write_text(head + ET.tostring(root, encoding="unicode") + "\n")
-    # the slots, floor samples and bind pose of the new model
     model = mujoco.MjModel.from_xml_path(str(xml))
     has_slots = "local_pos" in slots
     if has_slots:
         lp, ln = slots["local_pos"].copy(), slots["local_normals"].copy()
         for name, hname in hulls.items():
-            hull = ConvexHull(hull_vertices(model, hull_geom(model, hname)))   # as stored (float32 vertices)
+            hull = ConvexHull(hull_vertices(model, hull_geom(model, hname)))
             on = np.flatnonzero(slots["body_names"] == name)
             p, n = to_hull_surface(lp[on], hull)
-            moved = np.linalg.norm(p - lp[on], axis=1) > 1e-9   # a slot on the surface keeps its point and normal
+            moved = np.linalg.norm(p - lp[on], axis=1) > 1e-9
             lp[on[moved]], ln[on[moved]] = p[moved], n[moved]
             print(f"{name}: {len(on)} slots moved by "
                   f"{np.round(1000 * np.linalg.norm(lp[on] - slots['local_pos'][on], axis=1), 1)} mm")

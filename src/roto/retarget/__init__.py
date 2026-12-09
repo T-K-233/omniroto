@@ -1,4 +1,3 @@
-"""Whole-trajectory motion retargeting of a MuJoCo humanoid: one constrained SQP per clip."""
 from .clip import Clip, build_problem, solve_clip
 from .config import SqpConfig
 from .problem import ROBOTS, Problem, Robot, Source, load_robot, problem_from_source

@@ -1,5 +1,3 @@
-// The signed distance of a point to a convex hull (hull.Hull.signed_distance), shared by the Python binding
-// and the frame evaluation (engine.cpp).
 #pragma once
 
 #include <algorithm>
@@ -16,11 +14,8 @@
 #include "fp.hpp"
 
 namespace roto {
-
 using fp::dot3_row;
 
-// hull.closest_on_triangles for one point p and triangle (a, b, c): Voronoi regions tested in the order of the
-// np.where cascade, a later region winning -> whether the nearest point is in the open triangle.
 inline bool closest(const double *p, const double *a, const double *b, const double *c, double *out) {
   double ab[3], ac[3], ap[3], bp[3], cp[3];
   for (int k = 0; k < 3; k++) {
@@ -33,22 +28,22 @@ inline bool closest(const double *p, const double *a, const double *b, const dou
   double d1 = dot3_row(ab, ap), d2 = dot3_row(ac, ap), d3 = dot3_row(ab, bp), d4 = dot3_row(ac, bp),
          d5 = dot3_row(ab, cp), d6 = dot3_row(ac, cp);
   double va = d3 * d6 - d5 * d4, vb = d5 * d2 - d1 * d6, vc = d1 * d4 - d3 * d2;
-  if (d1 <= 0 && d2 <= 0) {   // vertex a
+  if (d1 <= 0 && d2 <= 0) {
     for (int k = 0; k < 3; k++) out[k] = a[k];
-  } else if (d3 >= 0 && d4 <= d3) {   // vertex b
+  } else if (d3 >= 0 && d4 <= d3) {
     for (int k = 0; k < 3; k++) out[k] = b[k];
-  } else if (vc <= 0 && d1 >= 0 && d3 <= 0) {   // edge ab
+  } else if (vc <= 0 && d1 >= 0 && d3 <= 0) {
     double s = d1 / (d1 - d3);
     for (int k = 0; k < 3; k++) out[k] = a[k] + ab[k] * s;
-  } else if (d6 >= 0 && d5 <= d6) {   // vertex c
+  } else if (d6 >= 0 && d5 <= d6) {
     for (int k = 0; k < 3; k++) out[k] = c[k];
-  } else if (vb <= 0 && d2 >= 0 && d6 <= 0) {   // edge ac
+  } else if (vb <= 0 && d2 >= 0 && d6 <= 0) {
     double s = d2 / (d2 - d6);
     for (int k = 0; k < 3; k++) out[k] = a[k] + ac[k] * s;
-  } else if (va <= 0 && d4 - d3 >= 0 && d5 - d6 >= 0) {   // edge bc
+  } else if (va <= 0 && d4 - d3 >= 0 && d5 - d6 >= 0) {
     double w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
     for (int k = 0; k < 3; k++) out[k] = b[k] + (c[k] - b[k]) * w;
-  } else {   // face
+  } else {
     double den = (va + vb) + vc, s = vb / den, t = vc / den;
     for (int k = 0; k < 3; k++) out[k] = (a[k] + ab[k] * s) + ac[k] * t;
     return true;
@@ -56,25 +51,22 @@ inline bool closest(const double *p, const double *a, const double *b, const dou
   return false;
 }
 
-inline double gap(const double *p, const double *q) {   // np.linalg.norm(q - p, axis=1) of one row
+inline double gap(const double *p, const double *q) {
   const double d[3] = {q[0] - p[0], q[1] - p[1], q[2] - p[2]};
   return fp::norm3_row(d);
 }
 
-// A convex hull: its face planes and a tree of bounding boxes over its triangles, for hull.Hull.signed_distance in
-// O(F) cheap plane values and O(log F) triangles per point.
 struct HullTree {
   struct Node {
     double lo[3], hi[3];
-    int left, first, count;   // children left and left + 1, or the triangles order[first .. first + count)
+    int left, first, count;
   };
-  std::vector<double> nrm, off, tri, nx, ny, nz;   // nx, ny, nz: the columns of nrm
-  std::vector<double> box;                         // per triangle its bounding box, lo then hi
+  std::vector<double> nrm, off, tri, nx, ny, nz;
+  std::vector<double> box;
   std::vector<Node> nodes;
   std::vector<int> order;
 
   HullTree() = default;
-  // nrm (F, 3), off (F), tri (F, 3, 3): the unit outward normals, offsets and triangles of the faces
   HullTree(std::vector<double> nrm_, std::vector<double> off_, std::vector<double> tri_)
       : nrm(std::move(nrm_)), off(std::move(off_)), tri(std::move(tri_)) {
     for (size_t f = 0; f < off.size(); f++) {
@@ -115,13 +107,10 @@ struct HullTree {
     nodes[at] = n;
   }
 
-  // n_f . p + off_f of the face f.
   double plane(const double *p, size_t f) const {
     return std::fma(nx[f], p[0], std::fma(ny[f], p[1], std::fma(nz[f], p[2], off[f])));
   }
 
-  // The largest plane value of p -> its first plane k. Two passes, four planes at a time with the same operations:
-  // the largest value, then the first plane that has it.
   double planes(const double *p, size_t &k) const {
     const long F = long(off.size());
     const __m256d px = _mm256_set1_pd(p[0]), py = _mm256_set1_pd(p[1]), pz = _mm256_set1_pd(p[2]);
@@ -149,7 +138,6 @@ struct HullTree {
     return d;
   }
 
-  // The squared distance of p to a box.
   static double away(const double *p, const double *lo, const double *hi) {
     double s = 0.0;
     for (int a = 0; a < 3; a++) {
@@ -159,11 +147,6 @@ struct HullTree {
     return s;
   }
 
-  // The distance of a point p outside the hull, whose largest plane value is that of the face k -> nout. The
-  // nearest triangle is the one of least computed distance, of equal ones the lowest index, in any order of
-  // visit: a box is skipped only when it is farther than the best distance by more than the rounding of both. The
-  // largest plane value is at most the distance, so a point over the inside of the triangle k is done. list
-  // (count): the triangles to visit, ascending; null: all, through the tree.
   double outside(const double *p, size_t k, double *nout, const int *list = nullptr, int count = 0) const {
     double c[3], cp[3];
     const bool over = closest(p, tri.data() + 9 * k, tri.data() + 9 * k + 3, tri.data() + 9 * k + 6, c);
@@ -186,18 +169,14 @@ struct HullTree {
       for (int i = n.first; i < n.first + n.count; i++) visit(order[i]);
       if (n.left < 0) continue;
       const Node &l = nodes[n.left], &r = nodes[n.left + 1];
-      const bool swap = away(p, l.lo, l.hi) < away(p, r.lo, r.hi);   // the nearer child last, popped first
+      const bool swap = away(p, l.lo, l.hi) < away(p, r.lo, r.hi);
       stack[top++] = n.left + (swap ? 1 : 0), stack[top++] = n.left + (swap ? 0 : 1);
     }
-    if (best > 0.0)   // a point on the surface keeps the normal of its face plane
+    if (best > 0.0)
       for (int a = 0; a < 3; a++) nout[a] = (p[a] - c[a]) / best;
     return best;
   }
 
-  // The signed distance of p, negative inside; nout (3): the unit normal of the nearest surface point. Inside or on
-  // the hull it is the largest plane value, with the normal of that plane (the first of equal ones); a point whose
-  // largest plane value is at least far keeps that value, a lower bound of its distance. Outside, the distance to the
-  // nearest triangle (of equally near ones the lowest index) and the direction from its nearest point.
   double distance(const double *p, double *nout, double far = INFINITY) const {
     size_t k;
     const double d = planes(p, k);
@@ -207,13 +186,9 @@ struct HullTree {
   }
 };
 
-// A grid over a hull and its surroundings. A cell lists the planes and the triangles that can decide the distance
-// of a point in it, so HullTree::distance reads two short lists; the values are those of the tree to the bit. Cells
-// fill on first use, from any thread, and a cell's lists depend on the hull alone.
 class HullCells {
  public:
   HullCells() = default;
-  // size: the edge of a cell, raised to keep the grid under most cells; pad: the reach of the grid past the hull
   explicit HullCells(const HullTree &h, double size = 0.015, double pad = 0.1, double most = 2e6) {
     double hi[3];
     for (int a = 0; a < 3; a++) lo_[a] = INFINITY, hi[a] = -INFINITY;
@@ -237,7 +212,6 @@ class HullCells {
   }
   ~HullCells() { clear(); }
 
-  // HullTree::distance(p, nout) of the hull h the grid was made for.
   double distance(const HullTree &h, const double *p, double *nout) const {
     long i[3];
     for (int a = 0; a < 3; a++) {
@@ -250,7 +224,7 @@ class HullCells {
     if (!c) {
       Cell *made = build(h, i), *seen = nullptr;
       if (slot.compare_exchange_strong(seen, made, std::memory_order_acq_rel)) c = made;
-      else std::free(made), c = seen;   // another thread filled it with the same lists
+      else std::free(made), c = seen;
     }
     double d = -INFINITY;
     size_t k = 0;
@@ -264,7 +238,7 @@ class HullCells {
  private:
   struct Cell {
     int planes, tris;
-    int idx[1];   // the planes, then the triangles, each ascending
+    int idx[1];
   };
   double lo_[3] = {0, 0, 0}, size_ = 1.0;
   long dim_[3] = {0, 0, 0};
@@ -276,10 +250,6 @@ class HullCells {
     count_ = 0;
   }
 
-  // The lists of the cell i. A plane is listed when its value somewhere in the cell reaches the largest of the
-  // planes' least values there, so the largest value of any point of the cell is on the list. A triangle is listed
-  // when its box is no farther from the cell than the triangle nearest the centre is from the cell's farthest
-  // point. Both with a margin over the rounding of the cell of a point and of the bounds.
   Cell *build(const HullTree &h, const long *i) const {
     const size_t F = h.off.size();
     const double half = 0.5 * size_ + 1e-9;
@@ -296,7 +266,7 @@ class HullCells {
     for (size_t f = 0; f < F; f++)
       if (v[f] + v[F + f] >= least - 1e-9) idx.push_back(int(f));
     const int planes = int(idx.size());
-    if (most > -1e-9) {   // a point of the cell can be outside the hull
+    if (most > -1e-9) {
       double best = INFINITY, c[3];
       for (size_t f = 0; f < F; f++) {
         if (HullTree::away(ctr, h.box.data() + 6 * f, h.box.data() + 6 * f + 3) > best * best) continue;
@@ -321,4 +291,5 @@ class HullCells {
   }
 };
 
-}  // namespace roto
+}
+

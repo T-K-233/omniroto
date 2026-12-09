@@ -1,15 +1,3 @@
-// The step QPs of the solver, solved in the steps themselves: a primal-dual interior-point method (Mehrotra's
-// predictor-corrector) on the block-pentadiagonal reduced system of the frames. One frame is a dense QP.
-//
-//   minimise   sum_t 0.5 x_t' H_t x_t + g_t' x_t
-//            + sum_{0<t<T-1} 0.5 |Lam^(1/2) (x_{t+1} - 2 x_t + x_{t-1} + c_t)|^2
-//            + sum_{t<T-1} -grad_t' a_t + 0.5 a_t' diag(curv_t) a_t,   a_t = conC_t x_t + conD_t x_{t+1}
-//            + sum_t w_t' max(lsoft_t - soft_t x_t, 0)
-//   subject to lx_t <= x_t <= ux_t,  vlo_t <= (x_{t+1} - x_t)[hinge] <= vhi_t,  hard_t x_t >= lhard_t
-//
-// A hard row can also be given by its body: row i = fW_i J6_b, fW_i (6) and J6_b (6, n) the Jacobian of body b = fb_i
-// (the ground rows of the samples of a foot are of this kind). These rows enter the reduced system as
-// J6_b' (sum_i d_i fW_i' fW_i) J6_b, a 6 x 6 sum per row in place of an n x n one.
 #pragma once
 
 #include <algorithm>
@@ -26,11 +14,8 @@
 #include "dense.hpp"
 
 namespace roto {
-
 using RowMat = Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
 
-// f(t, k) for t in [0, T) on nt threads, k < nt the thread. One thread runs the loop itself: a parallel region of one
-// thread still costs a call into the OpenMP runtime, as much as a small frame QP iteration.
 template <class Fn>
 void each_frame(int T, int nt, Fn &&f) {
   if (nt <= 1) {
@@ -41,8 +26,6 @@ void each_frame(int T, int nt, Fn &&f) {
   for (int t = 0; t < T; t++) f(t, omp_get_thread_num());
 }
 
-// a() and b(), on two threads of a team of nt (the team of every other loop, as a smaller one would end the threads
-// it leaves out).
 template <class A, class B>
 void both(int nt, A &&a, B &&b) {
   if (nt <= 1) {
@@ -58,17 +41,11 @@ void both(int nt, A &&a, B &&b) {
   }
 }
 
-// Symmetric positive definite block-pentadiagonal matrix of T blocks of n: D[t] the block (t, t) (lower triangle),
-// E[t] the block (t + 1, t), F[t] the block (t + 2, t), a diagonal one. factor() overwrites them with a Cholesky
-// factor that two threads can build and apply: the frames [0, m) are eliminated forward, the frames [m + 2, T)
-// backward (the two halves meet only in the frames m and m + 1), then the frames m and m + 1. A short matrix has no
-// second half. The caller sets D; factor() asks for each E[t] and F[t] when it first needs it, so that the block is
-// still in the cache when it is used.
 struct Band {
-  int T = 0, n = 0, m = 0, top = 0;   // top: the end of the frames the forward half and the middle cover
+  int T = 0, n = 0, m = 0, top = 0;
   std::vector<Eigen::MatrixXd> D, E, F;
-  Eigen::MatrixXd S0, S1, SE;         // what the backward half takes from D[m], D[m + 1] and E[m]
-  std::vector<double> inv;            // per frame, the reciprocals of the diagonal of its factor
+  Eigen::MatrixXd S0, S1, SE;
+  std::vector<double> inv;
 
   void resize(int T_, int n_) {
     T = T_, n = n_, m = T >= 16 ? (T - 2) / 2 : T, top = std::min(T, m + 2);
@@ -76,8 +53,6 @@ struct Band {
     inv.resize(size_t(T) * n);
   }
 
-  // The frame of the block d leaves its two neighbours on one side: e and f, its blocks towards them (f a diagonal),
-  // become its columns of the factor (f upper triangular), and d1 -= e e', e1 -= f e', d2 -= f f'.
   bool eliminate(int t, Eigen::MatrixXd *e, Eigen::MatrixXd *f, Eigen::MatrixXd *d1, Eigen::MatrixXd *e1,
                  Eigen::MatrixXd *d2) {
     const long N = n;
@@ -96,27 +71,22 @@ struct Band {
     return true;
   }
 
-  // Frame t leaves the frames after it, up to top: E[t] and F[t] become its columns of the factor.
   bool forward(int t) {
     const bool e = t + 1 < top, f = t + 2 < top;
     return eliminate(t, e ? &E[t] : nullptr, f ? &F[t] : nullptr, e ? &D[t + 1] : nullptr, f ? &E[t + 1] : nullptr,
                      f ? &D[t + 2] : nullptr);
   }
 
-  // Frame t >= m + 2 leaves the frames before it. The blocks of this half, E[t] from m + 1 and F[t] from m, hold
-  // their transposes, so the frame is eliminated as in the forward half; SE collects the transpose of its part of
-  // E[m].
   bool backward(int t) {
     return eliminate(t, &E[t - 1], &F[t - 2], t - 1 >= m + 2 ? &D[t - 1] : &S1, t - 2 >= m + 1 ? &E[t - 2] : &SE,
                      t - 2 >= m + 2 ? &D[t - 2] : t - 2 == m + 1 ? &S1 : &S0);
   }
 
-  // load_e(t), load_f(t): set E[t], F[t].
   template <class LoadE, class LoadF>
   bool factor(int threads, LoadE load_e, LoadF load_f) {
     bool ok_a = true, ok_b = true;
     S0.setZero(n, n), S1.setZero(n, n), SE.setZero(n, n);
-    const int e_end = std::min(m, T - 2), f_end = std::min(m - 1, T - 3);   // the last blocks of the forward half
+    const int e_end = std::min(m, T - 2), f_end = std::min(m - 1, T - 3);
     both(m < T ? threads : 1, [&] {
       if (0 <= e_end) load_e(0);
       for (int t = 0; t < m && ok_a; t++) {
@@ -143,25 +113,24 @@ struct Band {
     return true;
   }
 
-  // x (T n) <- the solution of the factored system with right-hand side x.
   void solve(double *x, int threads) const {
     const long N = n;
     auto X = [&](int t) { return x + size_t(t) * n; };
     auto less = [&](const Eigen::MatrixXd &A, int from, int t) { dense::axpys(N, N, A.data(), N, X(from), X(t), -1.0); };
     auto less_t = [&](const Eigen::MatrixXd &A, int from, int t) { dense::dots(N, N, A.data(), N, X(from), X(t), -1); };
-    auto down = [&](int t) {   // the forward half and the middle, first sweep
+    auto down = [&](int t) {
       if (t >= 1) less(E[t - 1], t - 1, t);
       if (t >= 2) less(F[t - 2], t - 2, t);
     };
-    auto up = [&](int t) {   // the same frames, second sweep
+    auto up = [&](int t) {
       if (t + 1 < top) less_t(E[t], t + 1, t);
       if (t + 2 < top) less_t(F[t], t + 2, t);
     };
-    auto after = [&](int t) {   // the frames after t in the backward half, whose blocks hold their transposes
+    auto after = [&](int t) {
       if (t + 1 < T && t + 1 >= m + 2) less(E[t], t + 1, t);
       if (t + 2 < T && t + 2 >= m + 2) less(F[t], t + 2, t);
     };
-    auto before = [&](int t) {   // the backward half, second sweep
+    auto before = [&](int t) {
       less_t(E[t - 1], t - 1, t);
       less_t(F[t - 2], t - 2, t);
     };
@@ -177,8 +146,6 @@ struct Band {
   }
 };
 
-// One frame of a step QP. The contact and velocity fields couple it to the next frame; empty: none. The hard rows
-// are the rows of hard, then the rows by body (J6 (6 B, n), fW (rows, 6), fb, lfact).
 struct QpStage {
   Eigen::MatrixXd H;
   Eigen::VectorXd g, lx, ux;
@@ -188,38 +155,31 @@ struct QpStage {
 };
 
 struct QpOut {
-  Eigen::VectorXd x, zl, zu, zhard;   // the step (T n), the multipliers of the box sides and of the hard rows
-  int status = 1, iters = 0;          // 0: solved; 1: iteration cap; 2: the reduced system is not positive definite
+  Eigen::VectorXd x, zl, zu, zhard;
+  int status = 1, iters = 0;
   double res_stat = 0, res_ineq = 0, res_comp = 0;
 };
 
 struct QpArgs {
-  double mu0 = 30.0, thr0 = 3e-3;     // start: slacks at least thr0 from their bounds, multipliers mu0 / slack
+  double mu0 = 30.0, thr0 = 3e-3;
   double tol_stat = 1e-2, tol_ineq = 1e-7, tol_comp = 1e-6;
   int iter_max = 100;
 };
 
 class BandQp {
  public:
-  int threads = 1;                 // the threads of a solve
-  double sec[7] = {0, 0, 0, 0, 0, 0, 0};   // seconds building the reduced systems (of a clip: in the residuals),
-                                           // factoring them, solving with them; setting up, in the residuals, the
-                                           // directions; the last is not used
+  int threads = 1;
+  double sec[7] = {0, 0, 0, 0, 0, 0, 0};
 
-  // lam (n) and c (T, n): the second-difference weights and offsets (lam null: none); hinge: the dofs of the
-  // velocity rows.
   void solve(const std::vector<QpStage> &st, const Eigen::VectorXd *lam, const RowMat *c,
              const std::vector<int64_t> &hinge, const QpArgs &args, QpOut &out) {
     using Eigen::VectorXd;
     const int T = int(st.size()), n = int(st[0].g.size());
     const int nh = T > 1 && st[0].vlo.size() ? int(hinge.size()) : 0;
     const size_t N = size_t(T) * n;
-    // The rows g(x) = A x - b >= 0 of frame t lie side by side: lower box (n), upper box (n), lower and upper
-    // velocity to the next frame (kv each), hard rows (kh), rows by body (kf), L1 rows (ks, + s) and the rows s >= 0
-    // (ks). A pass then reads a frame's rows once, from one place.
     struct Lay {
-      size_t at;                              // the first row of the frame
-      long ub, vl, vh, hd, sf, sk, end;       // from at: the first row of each group but the lower box
+      size_t at;
+      long ub, vl, vh, hd, sf, sk, end;
       long kv, kh, kf, ks;
     };
     std::vector<size_t> at(T + 1, 0), so(T + 1, 0), ho(T + 1, 0);
@@ -244,10 +204,6 @@ class BandQp {
       const double now = omp_get_wtime();
       sec[k] += now - clock, clock = now;
     };
-    // ---- the cost: P (block-pentadiagonal: PD, PE and the diagonal blocks lam two frames apart) and q
-    // the threads of the loops over the frames: one per 64 frames (two at least; the factor runs from both ends). A
-    // loop over the frames of a step QP takes microseconds per frame, and a larger team, which spans more of the
-    // caches the frames' blocks lie in, made the QP of a 321-frame clip 1.8x as slow on 32 threads as on 4.
     const int nt = T >= 16 ? std::max(2, std::min(threads, T / 64)) : 1;
     const bool smooth = lam && T > 2;
     PD_.resize(size_t(T)), PE_.resize(size_t(std::max(T - 1, 0))), pe_dense_.assign(size_t(T), 0);
@@ -257,7 +213,6 @@ class BandQp {
       auto qt = q.segment(size_t(t) * n, n);
       Dt = st[t].H, qt = st[t].g;
       if (t + 1 < T) PE_[t].setZero(n, n);
-      // 0.5 lam (x_{s+1} - 2 x_s + x_{s-1} + c_s)^2 of the frames s = t - 1, t, t + 1 inside the clip
       auto inner = [&](int s) { return smooth && s >= 1 && s + 1 < T; };
       auto lc = [&](int s) { return lam->cwiseProduct(c->row(s).transpose()); };
       if (inner(t - 1)) Dt.diagonal() += *lam, qt += lc(t - 1);
@@ -265,7 +220,6 @@ class BandQp {
       if (inner(t + 1)) Dt.diagonal() += *lam, qt += lc(t + 1);
       if (inner(t)) PE_[t].diagonal() -= 2.0 * *lam;
       if (inner(t + 1)) PE_[t].diagonal() -= 2.0 * *lam;
-      // -grad' a + 0.5 a' diag(curv) a, a = C x_t + D x_{t+1}, of the frames t - 1 and t
       if (t >= 1 && st[t - 1].cgrad.size()) {
         const QpStage &s = st[t - 1];
         Dt.noalias() += s.conD.transpose() * (s.ccurv.asDiagonal() * s.conD);
@@ -278,11 +232,10 @@ class BandQp {
         PE_[t].noalias() += s.conD.transpose() * Cw;
         qt.noalias() -= s.conC.transpose() * s.cgrad;
       }
-      Dt.triangularView<Eigen::StrictlyUpper>() = Dt.transpose();   // from its lower triangle
+      Dt.triangularView<Eigen::StrictlyUpper>() = Dt.transpose();
       if (t + 1 < T) pe_dense_[size_t(t)] = st[t].cgrad.size() > 0;
     });
 
-    // ---- the bounds b of the rows and the weights w of the L1 rows
     for (int t = 0; t < T; t++) {
       const Lay L = lay(t);
       b.segment(L.at, n) = st[t].lx;
@@ -294,7 +247,6 @@ class BandQp {
       w.segment(so[t], L.ks) = st[t].wsoft;
     }
     scratch_.resize(size_t(nt));
-    // per frame and body block of J6: the count, then the columns that are not zero (ascending)
     cols_.clear(), cols_at_.assign(size_t(T), 0);
     long most_rows = 0, most_body = 0;
     for (int t = 0; t < T; t++) {
@@ -313,7 +265,6 @@ class BandQp {
       k.ax.resize(longest), k.e.resize(longest), k.y.resize(longest), k.u.resize(longest);
       k.p0.resize(2 * nh), k.p1.resize(2 * nh), k.u6.resize(most_body);
     }
-    // out (the rows of frame t, from its first; not the velocity rows nor the rows s >= 0) = A_t xt
     auto rows_of = [&](int t, const Lay &L, const double *xt, Scratch &k, double *out) {
       for (int j = 0; j < n; j++) out[j] = xt[j], out[L.ub + j] = -xt[j];
       if (L.kh) dense::dots(n, L.kh, st[t].hard.data(), n, xt, out + L.hd, 0);
@@ -329,8 +280,6 @@ class BandQp {
       }
       if (L.ks) dense::dots(n, L.ks, st[t].soft.data(), n, xt, out + L.sf, 0);
     };
-    // out (n) += A_t' y: y the values of the rows of frame t from its first, yp those of the velocity rows of the
-    // frame before (lower, then upper)
     auto columns_of = [&](int t, const Lay &L, const double *y, const double *yp, Scratch &k, double *out) {
       for (int j = 0; j < n; j++) out[j] += y[j] - y[L.ub + j];
       for (int j = 0; j < nh; j++) {
@@ -344,7 +293,7 @@ class BandQp {
         std::fill_n(u6, B6, 0.0);
         const double *f = st[t].fW.data(), *yf = y + L.hd + L.kh;
         const int *fb = st[t].fb.data();
-        for (long i = 0; i < L.kf;) {   // a run of rows of one body, summed in registers
+        for (long i = 0; i < L.kf;) {
           const int b = fb[i];
           __m256d lo = _mm256_setzero_pd();
           __m128d hi = _mm_setzero_pd();
@@ -368,8 +317,6 @@ class BandQp {
       lines(st[t].hard.data(), st[t].hard.size()), lines(st[t].J6.data(), st[t].J6.size());
       lines(st[t].fW.data(), st[t].fW.size()), lines(st[t].soft.data(), st[t].soft.size());
     };
-    // f(i, d) on the velocity rows of every frame: i the lower row of a hinge (the upper one is kv later), d the
-    // hinge's difference of v to the next frame
     auto velocity_rows = [&](const VectorXd &v, auto &&f) {
       if (!nh) return;
       each_frame(T - 1, nt, [&](int t, int) {
@@ -379,7 +326,6 @@ class BandQp {
       });
     };
 
-    // ---- start: x = 0
     VectorXd x = VectorXd::Zero(N), s = VectorXd::Zero(nS), tt(m), z(m), rp = VectorXd::Zero(m), rs(nS), rd(N), r0(N);
     VectorXd dx = VectorXd::Zero(N), ds = VectorXd::Zero(nS), dt = VectorXd::Zero(m), dz = VectorXd::Zero(m), cr(m);
     VectorXd g0(N), g1(N);
@@ -394,15 +340,12 @@ class BandQp {
     z = args.mu0 * tt.cwiseInverse();
     M_.resize(T, n);
     out.status = 1;
-    struct Part {   // of a frame: sums, largest values and the longest step of its rows
+    struct Part {
       double zt = 0, rp = 0, comp = -INFINITY, rs = 0, rd = 0, a = 1, s1 = 0, s2 = 0;
     };
     std::vector<Part> part{size_t(T)};
     auto four = [](const double *v) { return (v[0] + v[1]) + (v[2] + v[3]); };
-    // the reduced system M = P + A' diag(z / t) A of a frame is built with its residuals: at the last iteration the
-    // build is wasted, which costs a clip less than reading the rows of its frames once more every iteration
     const bool eager = T >= 16;
-    // the diagonal block of frame t of the reduced system
     auto build = [&](int t, Scratch &w) {
       const Lay L = lay(t);
       const double *zl = z.data() + L.at, *tl = tt.data() + L.at;
@@ -417,7 +360,6 @@ class BandQp {
         }
         if (L.kv) Dt(i, i) += zl[L.vl + j] / tl[L.vl + j] + zl[L.vh + j] / tl[L.vh + j];
       }
-      // the rows as the columns of w.rows (n, k), scaled by the root of their weight: Dt += rows rows'
       const long kh = L.kh, ks = L.ks;
       if (w.rows.rows() < most_rows || w.rows.cols() != n) w.rows.resize(most_rows, n);
       for (long i = 0; i < kh; i++) w.rows.row(i) = std::sqrt(zl[L.hd + i] / tl[L.hd + i]) * st[t].hard.row(i);
@@ -427,12 +369,11 @@ class BandQp {
       }
       if (kh + ks) dense::syrk_ln(n, kh + ks, w.rows.data(), n, Dt.data(), n, false, true);
       if (const long k = L.kf) {
-        // by body: Dt += J6_b' (sum_i d_i f_i f_i') J6_b on the dofs that move the body
         const long B = st[t].J6.rows() / 6;
         w.S6.assign(size_t(B), Eigen::Matrix<double, 6, 6>::Zero());
         const double *f = st[t].fW.data();
         const int *fb = st[t].fb.data();
-        for (long i = 0; i < k;) {   // a run of rows of one body, summed in registers
+        for (long i = 0; i < k;) {
           const int b = fb[i];
           __m256d lo[6];
           __m128d hi[6];
@@ -472,10 +413,9 @@ class BandQp {
       }
     };
     int it = 0;
-    double step = 0.0;   // the step of the last direction, taken at the start of the next iteration
+    double step = 0.0;
     for (;; it++) {
       lap(it ? 5 : 3);
-      // ---- the step, the residuals and the right-hand side of the predictor, a frame at a time
       if (it) x += step * dx;
       velocity_rows(x, [&](size_t i, size_t k, double d) {
         for (const size_t r : {i, i + k}) {
@@ -508,7 +448,6 @@ class BandQp {
           rs[s0 + i] = w[s0 + i] - zl[L.sf + i] - zl[L.sk + i];
           pt.rs = std::max(pt.rs, std::fabs(rs[s0 + i]));
         }
-        // e of the predictor, whose complementarity residual is z t; the sums by fours, in the lanes of a vector
         const __m256d sign = _mm256_set1_pd(-0.0);
         __m256d vacc = _mm256_setzero_pd(), vcomp = _mm256_set1_pd(-INFINITY), vrp = _mm256_setzero_pd();
         long i4 = 0;
@@ -540,11 +479,10 @@ class BandQp {
             const size_t v = at[t - 1] + size_t(2 * n + j);
             k.p0[j] = -z[v], k.p1[j] = -((z[v] * tt[v] + z[v] * rp[v]) / tt[v]);
           }
-        // rd = P x + q - A' z and the right-hand side -rd + A' y
         double *rdt = rd.data() + size_t(t) * n, *r0t = r0.data() + size_t(t) * n;
         Eigen::Map<VectorXd> yt(rdt, n);
         const double *xs = x.data() + size_t(t) * n;
-        dense::dots(n, n, PD_[t].data(), n, xs, rdt, 0);   // PD is symmetric
+        dense::dots(n, n, PD_[t].data(), n, xs, rdt, 0);
         if (t + 1 < T) {
           if (pe_dense_[size_t(t)]) dense::dots(n, n, PE_[t].data(), n, xs + n, rdt, 1);
           else for (int j = 0; j < n; j++) rdt[j] += PE_[t](j, j) * xs[n + j];
@@ -570,7 +508,7 @@ class BandQp {
         out.res_ineq = std::max(out.res_ineq, pt.rp), out.res_comp = std::max(out.res_comp, pt.comp);
       }
       const double mu = zt / double(m);
-      if (!(out.res_stat == out.res_stat && out.res_ineq == out.res_ineq)) break;   // NaN: the solve failed
+      if (!(out.res_stat == out.res_stat && out.res_ineq == out.res_ineq)) break;
       if (out.res_stat <= args.tol_stat && out.res_ineq <= args.tol_ineq && out.res_comp <= args.tol_comp) {
         out.status = 0;
         break;
@@ -580,7 +518,7 @@ class BandQp {
       if (!eager) each_frame(T, nt, [&](int t, int thread) { build(t, scratch_[size_t(thread)]); });
       lap(0);
       auto load_e = [&](int t) {
-        if (t > M_.m) M_.E[t] = PE_[t].transpose();   // the backward half keeps the transposes
+        if (t > M_.m) M_.E[t] = PE_[t].transpose();
         else M_.E[t] = PE_[t];
         const size_t v = at[t] + size_t(2 * n);
         for (int j = 0; j < nh; j++) M_.E[t](hinge[j], hinge[j]) -= z[v + j] / tt[v + j] + z[v + nh + j] / tt[v + nh + j];
@@ -597,9 +535,6 @@ class BandQp {
       dx = r0;
       M_.solve(dx.data(), nt);
       lap(2);
-      // ---- the predictor's dt and dz, its longest step, and the two parts of the corrector's right-hand side:
-      // the corrector's y is the predictor's less u0 - centre u1, u0 = dz dt / t and u1 = 1 / t, and its
-      // complementarity residual z t + dz dt - centre
       velocity_rows(dx, [&](size_t i, size_t k, double d) {
         for (const size_t r : {i, i + k}) {
           dt[r] = (r == i ? d : -d) + rp[r];
@@ -607,7 +542,6 @@ class BandQp {
           cr[r] = dz[r] * dt[r];
         }
       });
-      // the directions of the rows of a frame but its velocity rows, from the step dx; centre: of the corrector
       auto directions = [&](int t, const Lay &L, Scratch &k, bool corrector, double centre) {
         const size_t s0 = so[t];
         const double *__restrict zl = z.data() + L.at, *__restrict tl = tt.data() + L.at, *__restrict rl = rp.data() + L.at;
@@ -643,7 +577,6 @@ class BandQp {
         for (; i4 + 4 <= L.end; i4 += 4) {
           const __m256d zv = _mm256_loadu_pd(zl + i4), tv = _mm256_loadu_pd(tl + i4);
           const __m256d dzv = _mm256_loadu_pd(dzl + i4), dtv = _mm256_loadu_pd(dtl + i4);
-          // the step to the bound of a row that moves towards it, 1 for the others
           va = _mm256_min_pd(va, _mm256_blendv_pd(one, _mm256_div_pd(_mm256_xor_pd(tv, sign), dtv),
                                                   _mm256_cmp_pd(dtv, zero, _CMP_LT_OQ)));
           va = _mm256_min_pd(va, _mm256_blendv_pd(one, _mm256_div_pd(_mm256_xor_pd(zv, sign), dzv),
@@ -682,13 +615,12 @@ class BandQp {
       });
       double a_aff = 1.0, s1 = 0.0, s2 = 0.0;
       for (const Part &pt : part) a_aff = std::min(a_aff, pt.a), s1 += pt.s1, s2 += pt.s2;
-      const double mu_aff = std::max((zt + a_aff * s1 + a_aff * a_aff * s2) / double(m), 0.0);   // (z + a dz)' (t + a dt) / m
+      const double mu_aff = std::max((zt + a_aff * s1 + a_aff * a_aff * s2) / double(m), 0.0);
       const double centre = std::pow(mu_aff / mu, 3.0) * mu;
       dx = r0 - g0 + centre * g1;
       lap(5);
       M_.solve(dx.data(), nt);
       lap(2);
-      // ---- the corrector's directions and the step
       velocity_rows(dx, [&](size_t i, size_t k, double d) {
         for (const size_t r : {i, i + k}) {
           dt[r] = (r == i ? d : -d) + rp[r];
@@ -732,19 +664,19 @@ class BandQp {
     if (out.status == 0 && !x.allFinite()) out.status = -1;
   }
 
-
  private:
   struct Scratch {
     RowMat rows;
-    Eigen::VectorXd u6, ax, e, y, u, p0, p1;   // of a frame: body moves; row values; values of the velocity rows before
+    Eigen::VectorXd u6, ax, e, y, u, p0, p1;
     std::vector<Eigen::Matrix<double, 6, 6>> S6;
   };
   Band M_;
-  std::vector<Eigen::MatrixXd> PD_, PE_;   // PD whole; PE a diagonal where pe_dense_ is 0
+  std::vector<Eigen::MatrixXd> PD_, PE_;
   std::vector<char> pe_dense_;
   std::vector<int> cols_;
   std::vector<size_t> cols_at_;
   std::vector<Scratch> scratch_;
 };
 
-}  // namespace roto
+}
+

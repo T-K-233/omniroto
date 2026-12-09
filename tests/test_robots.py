@@ -1,5 +1,3 @@
-"""Every robot asset directory: consistent assets, one hull collider per body, the URDF limits of the MJCF where a URDF
-exists, and roto one --robot on the fixture."""
 import dataclasses
 import subprocess
 import sys
@@ -27,10 +25,7 @@ def test_assets_agree(asset_dir):
     assert len(s["foot_body_names"]) == 2 and set(s["foot_body_names"].tolist()) <= names
     bodies = {model.body(b).name for b in range(model.nbody)}
     assert {str(s["center_body"]), *(str(n) for n in s["floor_body_names"])} <= bodies
-    # samples at z >= ground_margin keep the visual surface at z >= 0 only if floor_hull_tol <= ground_margin
     assert float(s["floor_hull_tol"]) <= SqpConfig().ground_margin
-    # at the T-pose template every face rotation is the SOMA -> retarget axis change, so every slot normal is the
-    # robot T-pose normal in retarget axes
     v = soma.to_retarget_frame(src["template_vertices"].astype(np.float64)[None], src)
     n = soma.slot_normals(v, src)[0]
     assert np.abs(n - src["robot_tpose_normals"] @ src["soma_to_retarget"].T.astype(np.float64)).max() < 1e-12
@@ -38,8 +33,6 @@ def test_assets_agree(asset_dir):
 
 @pytest.mark.parametrize("asset_dir", ASSETS, ids=lambda p: p.name)
 def test_every_body_with_visual_meshes_has_one_collider(asset_dir):
-    """Every body with visual meshes has one collider (the convex hull of those meshes, tools/build_colliders.py);
-    those of the waist roll and the ankle pitch links are in no self-collision pair and collide with no geom."""
     m = kin.load_model(load_robot(asset_dir).model_path)
     vis = {int(m.geom_bodyid[g]) for g, _ in kin.visual_meshes(m)}
     col = {b: collision.collision_geoms(m, b) for b in range(1, m.nbody)}
@@ -64,7 +57,7 @@ def test_solver_takes_no_equality_constraint(tmp_path, monkeypatch):
         text = f.read().replace('meshdir="meshes/"', f'meshdir="{robot.asset_dir / "meshes"}"')
     xml = tmp_path / "weld.xml"
     xml.write_text(text.replace("</mujoco>", '<equality><weld body1="pelvis" body2="torso_link"/></equality></mujoco>'))
-    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))   # the compiled model of the copy stays out of the user's cache
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
     with pytest.raises(ValueError, match="no equality constraints"):
         Solver(dataclasses.replace(conftest.fixture_problem(tmp_path, robot), model_path=str(xml)), SqpConfig())
 
@@ -83,8 +76,6 @@ def test_problem_needs_finite_targets_and_a_positive_fps(tmp_path):
 
 @pytest.mark.parametrize("asset_dir", ASSETS, ids=lambda p: p.name)
 def test_every_hinge_has_a_range_and_a_velocity_limit(asset_dir):
-    """The joint limits of every robot are read from its MJCF: each hinge has a finite range and a positive finite
-    velocity limit (custom numeric velocity_limit/<joint>)."""
     model = kin.load_model(load_robot(asset_dir).model_path)
     joints, dof, _ = kin.hinges(model)
     assert np.all(model.jnt_limited[joints]) and np.all(np.isfinite(model.jnt_range[joints]))
@@ -93,10 +84,8 @@ def test_every_hinge_has_a_range_and_a_velocity_limit(asset_dir):
     assert np.all(np.isfinite(v) & (v > 0))
 
 
-# a robot directory that ships the URDF its limits were written from (urdf/*.urdf, tools/write_urdf_limits.py)
 @pytest.mark.parametrize("asset_dir", [p for p in ASSETS if any((p / "urdf").glob("*.urdf"))], ids=lambda p: p.name)
 def test_joint_limits_are_those_of_the_shipped_urdf(asset_dir):
-    """Every MJCF hinge has the <limit lower upper velocity> of the shipped URDF joint of the same name."""
     model = kin.load_model(load_robot(asset_dir).model_path)
     (urdf,) = (asset_dir / "urdf").glob("*.urdf")
     limit = {j.get("name"): j.find("limit")
@@ -118,7 +107,6 @@ def test_velocity_limits_need_every_hinge():
 
 @pytest.mark.parametrize("asset_dir", ASSETS, ids=lambda p: p.name)
 def test_velocity_rows_are_the_joint_limits(tmp_path, asset_dir):
-    """The velocity rows of the step QP bound each hinge step by that joint's own limit / fps."""
     solver = Solver(conftest.fixture_problem(tmp_path, load_robot(asset_dir)), SqpConfig())
     v = kin.velocity_limits(solver.model)[solver.hinge_dof]
     assert np.ptp(v) > 0.0
@@ -128,14 +116,12 @@ def test_velocity_rows_are_the_joint_limits(tmp_path, asset_dir):
     for st in stages[:-1]:
         assert np.allclose(st.vel_hi, v / solver.fps - 0.01) and np.allclose(st.vel_lo, -v / solver.fps - 0.01)
     assert stages[-1].vel_hi is None
-    # the merit: frame 1 moved by twice each joint's limit exceeds it by v / fps into and v / fps - 0.02 out of frame 1
     q[1, solver.hinge_qpos] = q[0, solver.hinge_qpos] + 2.0 * v / solver.fps
     terms = solver.evaluate(q)
     assert (np.isclose(terms.vel_sum, (2.0 * v / solver.fps - 0.02).sum())
             and np.isclose(terms.vel_max, v.max() / solver.fps))
 
 
-# test_cli runs the default robot
 @pytest.mark.parametrize("asset_dir", [p for p in ASSETS if p.name != ASSET_DIR.name], ids=lambda p: p.name)
 def test_one_clip_on_robot(tmp_path, asset_dir):
     bvh = conftest.write_fixture_bvh(tmp_path / "fixture.bvh")
@@ -153,8 +139,6 @@ def _model_bytes(model: mujoco.MjModel) -> bytes:
 
 @pytest.mark.parametrize("asset_dir", ASSETS, ids=lambda p: p.name)
 def test_a_cached_model_is_the_compiled_model(asset_dir, tmp_path, monkeypatch):
-    """load_model compiles, writes <model_key>.mjb, and reads the same model back from it; a damaged copy compiles
-    again."""
     xml = load_robot(asset_dir).model_path
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
     kin.load_model.cache_clear()
@@ -173,8 +157,6 @@ def test_a_cached_model_is_the_compiled_model(asset_dir, tmp_path, monkeypatch):
 
 
 def test_the_model_key_covers_the_meshes_of_another_folder(tmp_path):
-    """A model whose meshdir is another folder: the meshes it names there are in its key. A named file that is absent
-    raises FileNotFoundError."""
     meshes = ASSET_DIR.parent / "unitree_g1" / "meshes"
     xml = tmp_path / "m.xml"
     xml.write_text(f'<mujoco><compiler meshdir="{meshes}"/><asset><mesh file="pelvis.STL"/></asset></mujoco>')
@@ -186,8 +168,6 @@ def test_the_model_key_covers_the_meshes_of_another_folder(tmp_path):
 
 @pytest.mark.parametrize("asset_dir", ASSETS, ids=lambda p: p.name)
 def test_the_tendon_rows_of_every_robot(tmp_path, asset_dir):
-    """The solver keeps at most one row per end of each limited fixed tendon of the MJCF, and every stage carries them
-    after its ground rows; a robot without such a row has the ground rows as its hard rows (the same arrays)."""
     robot = load_robot(asset_dir)
     solver = Solver(conftest.fixture_problem(tmp_path, robot), SqpConfig())
     _, lo, _ = kin.tendon_rows(kin.load_model(robot.model_path))
@@ -203,10 +183,6 @@ def test_the_tendon_rows_of_every_robot(tmp_path, asset_dir):
 
 
 def test_a_fixed_tendon_bounds_the_solution(tmp_path, monkeypatch):
-    """A limited fixed tendon over the left knee and hip pitch of the A3, a model without tendons, its upper end 0.05
-    under the largest length of the solution without it: the solver keeps one row (the lower end -10 lies beyond the
-    joint ranges), the solution with it stays in its range, the clip of a pose beyond it moves both hinges by half the
-    excess, and the clip raises when the joint ranges cannot reach the tendon range."""
     robot = load_robot("a3_ultra_t3d0")
     problem = conftest.fixture_problem(tmp_path, robot)
     problem = dataclasses.replace(problem, targets=problem.targets[:20], normal_targets=problem.normal_targets[:20])
@@ -220,7 +196,7 @@ def test_a_fixed_tendon_bounds_the_solution(tmp_path, monkeypatch):
     joints = "".join(f'<joint joint="{n}" coef="1"/>' for n in ("left_knee_joint", "left_hip_pitch_joint"))
     xml.write_text(text.replace("</mujoco>", f'<tendon><fixed limited="true" range="-10 {hi!r}">{joints}</fixed>'
                                 '</tendon></mujoco>'))
-    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))   # the compiled model of the copy stays out of the user's cache
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
     tendon = dataclasses.replace(problem, model_path=str(xml))
     L, lo, up = kin.tendon_rows(kin.load_model(str(xml)))
     assert L.shape == (1, model.nv) and lo[0] == -10.0 and up[0] == hi
@@ -230,14 +206,14 @@ def test_a_fixed_tendon_bounds_the_solution(tmp_path, monkeypatch):
     assert float((q[:, adr[0]] + q[:, adr[1]]).max()) <= hi + 1e-6
     assert info["max_violations"]["tendon"] <= 1e-6 and info["max_violations"]["limit"] <= 1e-6
     solver = Solver(tendon, SqpConfig())
-    assert np.array_equal(solver.ten_A, -L) and solver.ten_b[0] == -hi   # the joint ranges keep the length over -10
+    assert np.array_equal(solver.ten_A, -L) and solver.ten_b[0] == -hi
     t = int(np.argmax(q0[:, adr[0]] + q0[:, adr[1]]))
     qh = q0[t, solver.hinge_qpos]
     clipped = solver.clip_hinges(qh)
     moved = clipped - qh
     knee, hip = (int(np.flatnonzero(solver.hinge_qpos == a)[0]) for a in adr)
     assert np.allclose(moved[[knee, hip]], -0.025, atol=1e-5) and np.abs(np.delete(moved, [knee, hip])).max() < 1e-5
-    far = tmp_path / "far.xml"   # a tendon range that the joint ranges cannot reach
+    far = tmp_path / "far.xml"
     far.write_text(xml.read_text().replace(f'range="-10 {hi!r}"', 'range="-200 -100"'))
     solver = Solver(dataclasses.replace(problem, model_path=str(far)), SqpConfig())
     assert np.array_equal(solver.ten_A, -L) and solver.ten_b[0] == 100.0

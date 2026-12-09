@@ -56,7 +56,7 @@ ended it. A missing one adds `bvh` or `clip`. A retry appends another line, so t
 
 ## QA record
 
-`qa` (`retarget/qa.py`, whose docstrings define each metric):
+`qa` (`retarget/qa.py`):
 
 | group | keys |
 |---|---|
@@ -74,6 +74,33 @@ rows of the solve ([formulation.md](formulation.md#ground)) whose fade is at lea
 ground within 5 mm of it. `ground_mm` is the largest violation of the ground rows and `pen_max_mm` the depth inside
 the ground of the deepest visual-mesh vertex. A clip without stance frames or contact steps records NaN in `slip_cms`
 or the contact metrics, which strict JSON readers reject.
+
+- `ground_mm`, `collision_mm`: the largest ground and collision violation; `coll_min_dist_mm`: the closest pair
+  distance. `vel_cap_hits`: the hinge steps of at least 1 - `VEL_CAP_TOL` times the MJCF velocity limit / fps;
+  `vel_cap_joints`: the joints that hit it. `tendon_viol_max`: the largest excursion of a limited fixed tendon's length
+  outside its MJCF range, in its length unit; 0 without limited tendons.
+- `pen_max_mm`: the depth inside the ground of the deepest visual-mesh vertex, max over frames. `selfcol_max_mm`: the
+  deepest MuJoCo contact penetration between the collision geoms of a self-collision body pair, max over frames;
+  `selfcol_frac`: the fraction of frames where it exceeds `SELFCOL_DEPTH`.
+- `slip_cms`: the horizontal speed of the robot sole centroid between consecutive source stance frames, mean per foot,
+  mean over feet. A source foot is in stance when its toe and heel joint heights are within `STANCE_TOE` and
+  `STANCE_HEEL` of their clip minima; the sole is the lowest `SOLE_PCT` % in qpos0 of the vertices of the foot's
+  visual mesh.
+- `jerk_p99`: p99 of the absolute third difference of the hinge angles, rad/s^3, pooled over joints. `root_acc_p99`:
+  p99 of the norm of the second difference of the root position, m/s^2. `limit_viol_max_deg`: the largest excursion
+  of a hinge outside its MJCF range.
+- `contact_disagree_cms_*`, `contact_steps`: over the slot-steps whose contact rows have a fade of at least
+  `COUNT_FADE`, the norm of the two row residuals times fps, cm/s: median, p95, count. Rolling, pivoting and sliding of
+  the source cost nothing when the robot slot moves with it; on a planted body the error is the slot's speed along
+  the ground.
+- `hover_mm_*`, `contact_slot_frames`: the height of the robot slot less that of its source slot at every slot-frame
+  whose source slot has a fade of at least `COUNT_FADE`, mm: median, p95, count.
+- `ground_slip_cms_*`, `ground_contact_steps`: per body and step, the median displacement along the ground (normal
+  part removed) of the hull points within `GROUND_BAND` of the ground at t and t+1, times fps, cm/s: mean, p95,
+  count. It needs no source.
+- `flags`: ground when `ground_mm` > `FLAG_GROUND_MM` or `pen_max_mm` > `FLAG_PEN_MM`; collision when `collision_mm`
+  > `FLAG_COLL_MM` or `selfcol_max_mm` > `SELFCOL_DEPTH`; vel_cap when `vel_cap_hits` > 0; source_floor when the source
+  floor note is not "ok"; stop when `reason` is not "stationary".
 
 ## In Python
 

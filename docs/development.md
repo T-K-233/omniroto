@@ -100,8 +100,8 @@ roto does not run `ruff format`.
 
 ## Docs
 
-The pages of `docs/` are Markdown that GitHub renders. Sphinx builds them into HTML with MyST, plus an API reference
-from the docstrings (`docs/api.rst`):
+The pages of `docs/` are Markdown that GitHub renders. Sphinx builds them into HTML with MyST, plus the API reference
+(`docs/api.rst`):
 
 ```
 uv sync --group doc

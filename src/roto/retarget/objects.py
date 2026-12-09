@@ -1,20 +1,3 @@
-"""Scene objects of a clip: rigid convex bodies with a given pose at every frame, which the robot touches, carries and
-keeps out of.
-
-A ``SceneObject`` is the convex hull of its points in the object frame, with its pose (``pos``, ``quat``) in the world
-at every frame of the clip. The solver reads it in three ways:
-
-- Non-penetration: every robot collider keeps ``SqpConfig.obj_margin`` to it, the L1 term of the self-collision pairs
-  (``model_with_scene`` puts the hull into the solver model on a mocap body).
-- Object contact rule (``contact_rows``, ``gap_rows``), the ground contact rule of contacts.py in the frame of the
-  object: a slot whose source lies within ``obj_contact_zero`` of the object at two consecutive frames copies the
-  displacement of its source slot relative to the object along the two tangents of the object surface, and a robot
-  body whose source slots touch the object keeps its collider at the distance of the source from it.
-- Interaction mesh (mesh.py): surface samples of the object (``SceneObject.samples``) are vertices of the mesh.
-
-The object is an input: its trajectory is the one of the source, in the world of the robot (a reader scales the scene
-with the human, ``roto.datasets.body19``).
-"""
 import copy
 from dataclasses import dataclass, field
 
@@ -30,24 +13,13 @@ from ..hull import Hull
 from .config import SqpConfig
 from .contacts import ContactRows, fade, huber, tangents
 
-BODY_PREFIX = "object_"   # the mocap body and the mesh of object i in the solver model
-SNAP_CLEAR = 0.003    # m, least target of a gap row over obj_margin
-MESH_FAR = 0.30       # m, source distance to an object from which ``SqpConfig.point_fade`` leaves the point weight
+BODY_PREFIX = "object_"
+SNAP_CLEAR = 0.003
+MESH_FAR = 0.30
 
 
 @dataclass
 class SceneObject:
-    """One rigid convex object of a clip of T frames; metres, world frame z up.
-
-    Attributes:
-        name: Name of the object.
-        points: (P, 3) points of the object in its own frame. The object is their convex hull.
-        pos: (T, 3) position of the object frame in the world at every frame.
-        quat: (T, 4) orientation of the object frame, w, x, y, z.
-        vertices: (V, 3) hull vertices, object frame (derived).
-        faces: (F, 3) hull triangles into ``vertices``, outward (derived).
-    """
-
     name: str
     points: np.ndarray
     pos: np.ndarray
@@ -72,22 +44,15 @@ class SceneObject:
 
     @property
     def rot(self) -> np.ndarray:
-        """(T, 3, 3) rotation of the object frame at every frame."""
         return Rotation.from_quat(self.quat[:, [1, 2, 3, 0]]).as_matrix()
 
     def local(self, x: np.ndarray) -> np.ndarray:
-        """World points ``x`` (T, K, 3) in the object frame of their frame."""
         return np.einsum("tji,tkj->tki", self.rot, x - self.pos[:, None])
 
     def signed_distance(self, x: np.ndarray, reach: float = np.inf) -> tuple[np.ndarray, np.ndarray]:
-        """Signed distance (P,) of the points ``x`` (P, 3) of the object frame to the hull, negative inside, and its
-        unit gradient (P, 3) (``roto.hull.Hull.signed_distance``): the normal of the nearest face inside the hull, the
-        direction from the nearest point of the hull outside it. A point whose largest face distance is ``reach`` or
-        more reads that lower bound of its distance and the normal of that face."""
         return self.hull.signed_distance(np.asarray(x, dtype=np.float64).reshape(-1, 3), reach)
 
     def samples(self, n: int, seed: int = 0) -> np.ndarray:
-        """(n, 3) points on the hull surface in the object frame, drawn by face area with the fixed ``seed``."""
         rng = np.random.default_rng(seed)
         tri = self.vertices[self.faces]
         area = 0.5 * np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1)
@@ -100,11 +65,6 @@ class SceneObject:
 
 def model_with_scene(model_path: str, ground: np.ndarray,
                      objects: tuple) -> tuple[mujoco.MjModel, np.ndarray, np.ndarray, np.ndarray]:
-    """The robot model with the finite boxes of ``ground`` on one static body (``roto.ground.model_with_boxes``) and
-    every object of ``objects`` as a mesh geom on its own mocap body, after the robot in the tree -> (model, (P,) geom
-    id of each ground box, -1 for a half-space, (N,) body id and (N,) geom id of each object). The object geoms take
-    contype 2 and conaffinity 0: MuJoCo builds their hulls and collides them with nothing, the robot bodies and geoms
-    keep the ids of the robot model. Without a finite box and an object, the robot model itself."""
     def add(spec: mujoco.MjSpec) -> None:
         for i, o in enumerate(objects):
             name = f"{BODY_PREFIX}{i}"
@@ -119,9 +79,6 @@ def model_with_scene(model_path: str, ground: np.ndarray,
 
 
 class SourceDistances:
-    """The source slots against every object: per object the slot points in its frame ``x`` (T, K, 3), their signed
-    distance ``h`` (T, K) to it (a lower bound from ``reach`` on) and the unit gradient ``n`` (T, K, 3) in its frame."""
-
     def __init__(self, targets: np.ndarray, objects: tuple, reach: float):
         self.x, self.h, self.n = [], [], []
         for o in objects:
@@ -132,13 +89,10 @@ class SourceDistances:
             self.n.append(n.reshape(x.shape))
 
     def nearest(self) -> np.ndarray:
-        """(T, K) distance of every source slot to its nearest object."""
         return np.min(self.h, axis=0)
 
 
 def smoothed(o: SceneObject, sigma: float) -> SceneObject:
-    """``o`` with its poses under a Gaussian filter of standard deviation ``sigma`` frames over time (the quaternions
-    in one hemisphere, filtered by component and normalised); ``o`` itself for sigma 0."""
     if sigma <= 0 or len(o.pos) < 3:
         return o
     out = copy.copy(o)
@@ -152,12 +106,6 @@ def smoothed(o: SceneObject, sigma: float) -> SceneObject:
 
 
 def steadiness(src: SourceDistances, objects: tuple, fps: float, cfg: SqpConfig) -> list[np.ndarray]:
-    """Per object the weight factor (T, K) in (0, 1] of the contact rows of every slot: 1 / (1 + (j / obj_jerk)^2).
-    j is the jerk of the point of the object under the slot, the third difference times fps^3 of the world positions
-    that the point x_t of the object frame takes under the object poses of t-1 to t+2, the larger of the two
-    differences that hold frame t and of the one before. A tracked object pose that jumps (a rotation of a ball of
-    800 deg/s over one frame) has a jerk far over that of a carried object; the rows hold the robot slot in the frame
-    of the object, so they would pass the jump on to the arm. All 1 with ``cfg.obj_jerk`` 0."""
     out = []
     for o, x in zip(objects, src.x):
         T = len(x)
@@ -165,11 +113,11 @@ def steadiness(src: SourceDistances, objects: tuple, fps: float, cfg: SqpConfig)
         if cfg.obj_jerk > 0 and T >= 4:
             R = o.rot
             c = [np.einsum("tij,tkj->tki", R[1 + a:T - 2 + a], x[1:T - 2]) + o.pos[1 + a:T - 2 + a, None]
-                 for a in (-1, 0, 1, 2)]   # the point of frame t under the poses t-1, t, t+1, t+2; t = 1 .. T-3
+                 for a in (-1, 0, 1, 2)]
             j = np.linalg.norm(c[3] - 3.0 * c[2] + 3.0 * c[1] - c[0], axis=2) * fps ** 3
-            j = np.concatenate([j[:1], j, j[-1:], j[-1:]])                       # (T, K): the difference of t-1 .. t+2
-            j = np.maximum(j, np.concatenate([j[:1], j[:-1]]))                   # and the one before
-            j = np.maximum(j, np.concatenate([j[1:], j[-1:]]))                   # and the one after
+            j = np.concatenate([j[:1], j, j[-1:], j[-1:]])
+            j = np.maximum(j, np.concatenate([j[:1], j[:-1]]))
+            j = np.maximum(j, np.concatenate([j[1:], j[-1:]]))
             g = 1.0 / (1.0 + (j / cfg.obj_jerk) ** 2)
         out.append(g)
     return out
@@ -177,15 +125,6 @@ def steadiness(src: SourceDistances, objects: tuple, fps: float, cfg: SqpConfig)
 
 def contact_rows(src: SourceDistances, objects: tuple, slot_body: np.ndarray, fps: float,
                  cfg: SqpConfig, sigma: float = 0.0) -> ContactRows:
-    """The tangential contact rows of the source slots on the objects: the rule of ``contacts.contact_rows`` in the
-    frame of each object. A slot within ``cfg.obj_contact_zero`` of an object at t and t+1 gives two rows over
-    t -> t+1: along the two tangents of the object surface at the midpoint of its two positions in the object frame,
-    the robot slot moves relative to the object as its source slot does. The rows are linear in the two robot slot
-    positions (``ContactRows.tangent`` at t, ``tangent_next`` at t+1, the tangents turned into the world by the object
-    orientation of each frame). A body whose contact slots move at most ``cfg.contact_speed`` relative to the object
-    (their fade-weighted mean speed) gets zero targets: it holds the object without sliding on it. With ``sigma`` the
-    source displacements come from the slot positions in the object frame under a Gaussian filter of that many
-    frames over time: the rows are stiff, and would pass the frame-to-frame noise of the source on to the arm."""
     T = len(src.x[0]) if objects else 0
     rows = ContactRows(np.zeros((T, 0)), *([[] for _ in range(max(T - 1, 0))] for _ in range(7)))
     for o, x, h, g in zip(objects, src.x, src.h, steadiness(src, objects, fps, cfg)):
@@ -223,36 +162,16 @@ def contact_rows(src: SourceDistances, objects: tuple, slot_body: np.ndarray, fp
 
 
 def merge_rows(a: ContactRows, b: ContactRows) -> ContactRows:
-    """The rows of ``a`` (whose ``height`` is kept) followed, in every interval, by those of ``b``."""
     return ContactRows(a.height, *([np.concatenate([x, y]) for x, y in zip(getattr(a, k), getattr(b, k))]
                                    for k in ContactRows._fields[1:]))
 
 
 def gap_rows(src: SourceDistances, slot_body: np.ndarray, end_bodies: np.ndarray, cfg: SqpConfig,
              steady: list[np.ndarray] | None = None, sigma: float = 0.0) -> list[list[tuple]]:
-    """The gap rows of the object contact rule, the rows along the contact normal -> per frame a list of (object
-    index, slots (n,), weights (n,), targets (n,) in m). A slot whose source lies within ``cfg.obj_contact_zero`` of an
-    object keeps a target distance to that object. Its weight is its fade (``cfg.obj_contact_full`` to
-    ``cfg.obj_contact_zero``) over the sum of the fades of its body at that frame where that sum exceeds 1, so a body
-    weighs at most ``cfg.w_obj_gap`` whatever its slot count (the torso holds a third of the slots). The target is the
-    distance h of its source slot less the snap of its body, and at least ``cfg.obj_margin`` + SNAP_CLEAR: a slot lies
-    on or inside its collider, so the collider then rests clear of the L1 rows of the object pairs, whose gradient
-    jumps between two flat faces in contact.
-
-    With ``cfg.obj_snap`` a body of ``end_bodies`` (the hands and feet: the bodies without a child body) has the snap
-    fade(h_min) (h_min - obj_margin - SNAP_CLEAR), h_min the least source distance of its slots: a hand within
-    ``obj_contact_full``
-    of the object in the source touches it on the robot, its slots keeping their offsets from each other, and the snap
-    fades out to ``obj_contact_zero``. The source skin is a generic body without finger motion, so its hands hold an
-    object from up to a few cm away. The distance of a point to a convex object is smooth outside it, unlike that of
-    two polytopes with parallel faces. ``sigma`` filters the source distances of the targets over time
-    (``cfg.obj_smooth`` in frames of the clip). ``steady`` (``steadiness``) scales the weights; they are slopes per
-    metre,
-    ``cfg.w_obj_gap`` at most per body."""
     T = len(src.h[0]) if src.h else 0
     out, floor = [[] for _ in range(T)], cfg.obj_margin + SNAP_CLEAR
     for i, h in enumerate(src.h):
-        if sigma > 0 and T >= 3:   # the weights and targets follow the source distances filtered over time
+        if sigma > 0 and T >= 3:
             h = gaussian_filter1d(h, sigma, axis=0, mode="nearest")
         f = fade(h, cfg.obj_contact_full, cfg.obj_contact_zero)
         snap, share = np.zeros_like(h), np.ones_like(h)
@@ -273,9 +192,6 @@ def gap_rows(src: SourceDistances, slot_body: np.ndarray, end_bodies: np.ndarray
 
 def scene_rows(targets: np.ndarray, objects: tuple, slot_body: np.ndarray, end_bodies: np.ndarray, fps: float,
                cfg: SqpConfig) -> tuple[ContactRows | None, list | None, tuple, np.ndarray | None]:
-    """The rows of a clip against its scene objects -> (tangential rows or None, gap rows or None, the objects at the
-    poses that these rows take, the (T, K) reach of ``cfg.point_fade`` or None). The rows take the object poses and
-    the source distances under the filter of ``cfg.obj_smooth`` (in frames at 30 fps)."""
     if not objects:
         return None, None, objects, None
     sigma = cfg.obj_smooth * fps / 30.0
@@ -291,10 +207,6 @@ def scene_rows(targets: np.ndarray, objects: tuple, slot_body: np.ndarray, end_b
 
 def ground_gap_rows(gap: list | None, height: np.ndarray, slot_body: np.ndarray, fps: float,
                     cfg: SqpConfig) -> list | None:
-    """``gap`` with the ground gap rows of ``cfg.w_ground_gap``: per frame and body in ground contact one row
-    (-1, slots (n,), weight, target, coefficients (n,)): the mean distance of its contact slots to the ground, by
-    their fades of the contact rule, keeps that of their source slots (``height`` (T, K)), filtered over the frames
-    in contact by ``cfg.obj_smooth``."""
     if cfg.w_ground_gap <= 0:
         return gap
     gap = gap or [[] for _ in range(len(height))]
@@ -304,7 +216,6 @@ def ground_gap_rows(gap: list | None, height: np.ndarray, slot_body: np.ndarray,
         tot = gf[:, sel].sum(axis=1)
         mean = (gf[:, sel] * height[:, sel]).sum(axis=1) / np.maximum(tot, 1e-12)
         if cfg.obj_smooth > 0 and len(mean) >= 3 and tot.any():
-            # the frames out of contact hold the last contact value, those before the first contact its value
             idx = np.maximum.accumulate(np.where(tot > 0.0, np.arange(len(mean)), 0))
             idx[:np.argmax(tot > 0.0)] = np.argmax(tot > 0.0)
             mean = mean[idx]
@@ -316,14 +227,12 @@ def ground_gap_rows(gap: list | None, height: np.ndarray, slot_body: np.ndarray,
 
 
 def gap_cost(rows: list, t: int, p_s: np.ndarray, calm: tuple, boxes: np.ndarray, delta: float) -> tuple[float, list]:
-    """Huber cost of the gap rows ``rows`` of frame ``t`` at the robot slots ``p_s`` (K, 3) and, per entry, (slots,
-    world directions (n, 3), Huber gradient, Huber curvature, one row for the entry or one per slot)."""
     cost, out = 0.0, []
     for i, ks, w, target, *coef in rows:
-        if i < 0:   # one row: the weighted mean distance of the slots to the ground
+        if i < 0:
             dist = np.array([coef[0] @ ground.distance(boxes, p_s[ks])])
             n = coef[0][:, None] * ground.normal(boxes, p_s[ks])
-        else:       # the distance to the object at its filtered pose
+        else:
             R = calm[i].rot[t]
             dist, n = calm[i].signed_distance((p_s[ks] - calm[i].pos[t]) @ R)
             n = n @ R.T

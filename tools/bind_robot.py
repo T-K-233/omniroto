@@ -52,26 +52,21 @@ from scipy.spatial import cKDTree
 from torch import nn
 from torch.utils.data import DataLoader, Dataset
 
-NUM_POINTS = 4096       # points per template
-OVERSAMPLE = 8          # surface candidates per point
-SKIN_SEED = 1000        # the first human template of humanoid_retarget_pipeline.py:781 (seed 0 + 1000)
-ROBOT_SEED = 9000       # humanoid_retarget_pipeline.py:831
+NUM_POINTS = 4096
+OVERSAMPLE = 8
+SKIN_SEED = 1000
+ROBOT_SEED = 9000
 EPOCHS, BATCH, LR, MIN_LR, WEIGHT_DECAY = 500, 2, 1e-3, 1e-5, 1e-4
 REPULSION, REPULSION_K, REPULSION_RADIUS = 0.002, 8, 0.035
 EDGE, EDGE_K, NOISE, JITTER = 0.4, 32, 0.002, 0.05
 LATENT, HIDDEN = 1024, 512
-TRAIN_THREADS = 16      # CPU threads of the training; the result depends on this count
-NEAREST_VERTEX_K = 24   # candidate faces: those of the 24 nearest mesh vertices
+TRAIN_THREADS = 16
+NEAREST_VERTEX_K = 24
 SLOT_SEED = 0
-TIE_BARY = 1e-6        # a barycentric weight under this puts a skin slot on an edge or vertex of its face
-# a view at an absolute cosine under this to a face normal runs in the plane of the face; such a ray can slide along
-# the seam between two shells onto an inner face (the shells of the G1 foot meet at z = -28.5 mm)
+TIE_BARY = 1e-6
 GRAZING_COS = 1e-3
-CENTER_TO_SOMA = [1, 2, 0]   # SOMA axes (x, y, z) = centre-body axes (y, z, x)
-# robot root frame (x, y, z) = SMPL frame (z, x, y) (retarget_smpl_to_humanoid_surface_vector.py:105)
+CENTER_TO_SOMA = [1, 2, 0]
 SMPL_TO_ROBOT = np.array([[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32)
-# UMR BODY_SEGMENT_SURFACE_COST_CONFIG_19 (retarget_body_segment_surface.py:161-183), in part-id order 1..19:
-# (sample_slots, point_cost, normal_cost)
 SEGMENT_TABLE = {
     "rightHand": (15, 10.0, 1.0), "rightUpLeg": (25, 10.0, 5.0), "leftArm": (15, 10.0, 5.0),
     "head": (20, 1.0, 1.0), "leftLeg": (20, 10.0, 5.0), "leftFoot": (30, 10.0, 1.0), "torso": (50, 20.0, 5.0),
@@ -81,10 +76,6 @@ SEGMENT_TABLE = {
     "rightShoulder": (30, 0.0, 0.5), "leftUpperArm": (30, 0.0, 0.1), "rightUpperArm": (30, 0.0, 0.1),
 }
 PART_ID = {name: i + 1 for i, name in enumerate(SEGMENT_TABLE)}
-# UMR's character schema mimickit_humanoid_body_v1, one segment per body of the MimicKit humanoid (PARC's character;
-# retarget_body_segment_surface_character.py:6-31), with the cost_config of
-# humanoid_retarget_defaults_humanoid_character.json:77-96 that its character pipeline loads
-# (humanoid_retarget_pipeline_character.py:36, 68-75)
 CHARACTER_TABLE = {
     "pelvis": (24, 10.0, 0.0), "torso": (42, 10.0, 5.0), "head": (16, 10.0, 1.0),
     "left_upper_arm": (12, 10.0, 5.0), "left_lower_arm": (12, 10.0, 5.0), "left_hand": (8, 10.0, 1.0),
@@ -94,8 +85,6 @@ CHARACTER_TABLE = {
 }
 PARC_FILE = "parc_targets.npz"
 
-
-# ---- 1. dataset (build_correspondence_ae_dataset.py) ----
 
 def farthest_point_sampling(points: np.ndarray, n: int, seed: int) -> np.ndarray:
     rng = np.random.default_rng(seed)
@@ -111,8 +100,6 @@ def farthest_point_sampling(points: np.ndarray, n: int, seed: int) -> np.ndarray
 
 
 def exterior_faces(vertices: np.ndarray, faces: np.ndarray, face_ids: np.ndarray, min_cos: float = -1.0) -> np.ndarray:
-    """Mask of ``face_ids`` seen first from at least two of the 26 outside view directions (:490-538). A view counts
-    only where the absolute cosine between it and the face normal exceeds ``min_cos``."""
     mesh = trimesh.Trimesh(vertices=vertices, faces=faces.astype(np.int64), process=False)
     from trimesh.ray.ray_pyembree import RayMeshIntersector
     hit = RayMeshIntersector(mesh)
@@ -135,7 +122,6 @@ def exterior_faces(vertices: np.ndarray, faces: np.ndarray, face_ids: np.ndarray
 
 
 def sample_surface(vertices: np.ndarray, faces: np.ndarray, seed: int, exterior: bool) -> tuple[np.ndarray, np.ndarray]:
-    """NUM_POINTS farthest-point samples of area-uniform surface candidates and their faces (:346-416)."""
     vertices = np.asarray(vertices, dtype=np.float64)
     tri = vertices[faces]
     fn = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
@@ -158,8 +144,6 @@ def sample_surface(vertices: np.ndarray, faces: np.ndarray, seed: int, exterior:
 
 
 def visual_geoms(model: mujoco.MjModel) -> np.ndarray:
-    """UMR's "auto" surface geoms (mujoco_geom_surface.py:21-74): non-colliding mesh geoms off group 3, else every
-    mesh geom, else (a model without meshes) every sphere, capsule, ellipsoid, cylinder and box; none on the world."""
     ids = np.flatnonzero((model.geom_type == mujoco.mjtGeom.mjGEOM_MESH) & (model.geom_bodyid != 0))
     vis = ids[(model.geom_contype[ids] == 0) & (model.geom_conaffinity[ids] == 0) & (model.geom_group[ids] != 3)]
     if ids.size:
@@ -184,9 +168,6 @@ def _connect(rings, n):
 
 
 def geom_mesh(model: mujoco.MjModel, g: int) -> tuple[np.ndarray, np.ndarray]:
-    """(vertices, faces) of geom ``g`` in its frame: its mesh, or UMR's tessellation of a primitive
-    (mujoco_geom_surface.py:79-199: sphere 24 around and 13 rings, capsule 24 around and 8 rings per cap, box 12
-    triangles)."""
     t, size = model.geom_type[g], np.asarray(model.geom_size[g], dtype=np.float64)
     if t == mujoco.mjtGeom.mjGEOM_MESH:
         m = model.geom_dataid[g]
@@ -213,7 +194,6 @@ def geom_mesh(model: mujoco.MjModel, g: int) -> tuple[np.ndarray, np.ndarray]:
 
 
 def rest_data(model: mujoco.MjModel, slots) -> mujoco.MjData:
-    """Model data at the hand-set rest pose of retarget_slots.npz."""
     data = mujoco.MjData(model)
     mujoco.mj_resetData(model, data)
     if model.jnt_type[0] == mujoco.mjtJoint.mjJNT_FREE:
@@ -225,8 +205,6 @@ def rest_data(model: mujoco.MjModel, slots) -> mujoco.MjData:
 
 
 def robot_mesh(model: mujoco.MjModel, data: mujoco.MjData, center: str):
-    """(vertices (float32, centre-body frame), faces, geom of each face) of the visual meshes
-    (retarget_smpl_to_humanoid_surface_vector.py:627-654)."""
     c = model.body(center).id
     cpos, crot = data.xpos[c], data.xmat[c].reshape(3, 3)
     verts, faces, fgeom, off = [], [], [], 0
@@ -241,12 +219,9 @@ def robot_mesh(model: mujoco.MjModel, data: mujoco.MjData, center: str):
 
 
 def mesh_height(v: np.ndarray) -> float:
-    """y-extent, or the largest extent when y is under 0.6 of it (train_correspondence_...:46-53)."""
     ext = v.max(0) - v.min(0)
     return float(ext.max()) if ext[1] < 0.6 * ext.max() else float(ext[1])
 
-
-# ---- 2. correspondence (train_correspondence_template_residual_ae.py) ----
 
 class TemplateResidualAE(nn.Module):
     def __init__(self, template: np.ndarray):
@@ -270,9 +245,6 @@ class TemplateResidualAE(nn.Module):
 
 
 class Jittered(Dataset):
-    """A normalised point cloud as the target, and as the source turned about z by up to JITTER rad, with Gaussian
-    noise NOISE, in random order (train_correspondence_...:217-241)."""
-
     def __init__(self, points: np.ndarray):
         self.points = points
 
@@ -287,7 +259,6 @@ class Jittered(Dataset):
 
 
 def geodesic_edges(points, vertices, faces, face_ids, k, chunk=128):
-    """Each template point's k nearest template points by mesh-graph distance (:320-388)."""
     nv, n = len(vertices), len(points)
     e = np.unique(np.sort(np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]]), axis=1), axis=0)
     ew = np.linalg.norm(vertices[e[:, 0]] - vertices[e[:, 1]], axis=1)
@@ -311,8 +282,6 @@ def geodesic_edges(points, vertices, faces, face_ids, k, chunk=128):
 
 
 def train(points: np.ndarray, meshes: list, seed: int, sort=(1, 2, 0)) -> np.ndarray:
-    """Reconstructions (2, NUM_POINTS, 3) in metres of the source (template, index 0) and robot point clouds. The
-    template points are sorted by the axes ``sort``, first axis first (UMR template_sort)."""
     torch.set_num_threads(TRAIN_THREADS)
     torch.use_deterministic_algorithms(True)
     random.seed(seed)
@@ -331,7 +300,7 @@ def train(points: np.ndarray, meshes: list, seed: int, sort=(1, 2, 0)) -> np.nda
     loader = DataLoader(Jittered(norm), batch_size=BATCH, shuffle=True)
     for epoch in range(1, EPOCHS + 1):
         model.train()
-        src, tgt = next(iter(loader))   # one batch holds both samples
+        src, tgt = next(iter(loader))
         recon, res = model(src)
         d = torch.cdist(recon, tgt) ** 2
         chamfer = d.min(dim=2).values.mean() + d.min(dim=1).values.mean()
@@ -351,11 +320,7 @@ def train(points: np.ndarray, meshes: list, seed: int, sort=(1, 2, 0)) -> np.nda
     return recon.numpy() * scales
 
 
-# ---- 3. slots ----
-
 def closest_on_mesh(points, vertices, faces):
-    """(face ids, barycentric weights, closest points, unit face normals) of each point's nearest mesh point among the
-    faces of its NEAREST_VERTEX_K nearest vertices (smpl_surface_retarget_common.py:711-778)."""
     v2f = [[] for _ in range(len(vertices))]
     for fi, f in enumerate(faces):
         for v in f:
@@ -365,7 +330,7 @@ def closest_on_mesh(points, vertices, faces):
     fid, bary = np.empty(n, np.int32), np.empty((n, 3), np.float32)
     cp, cn = np.empty((n, 3), np.float32), np.empty((n, 3), np.float32)
     for i, p in enumerate(points):
-        cand = set()   # UMR's set, in its iteration order: it settles ties between faces at one distance
+        cand = set()
         for v in near[i]:
             cand.update(v2f[int(v)])
         cand = np.fromiter(cand, dtype=np.int32)
@@ -381,8 +346,6 @@ def closest_on_mesh(points, vertices, faces):
 
 
 def snap_exterior(points, vertices, faces):
-    """(face ids into ``faces``, closest points, unit face normals) of each point's nearest point on the exterior
-    faces of the mesh: ``exterior_faces`` without the views that lie in the plane of a face (GRAZING_COS)."""
     ext = np.flatnonzero(exterior_faces(vertices, faces, np.arange(len(faces)), GRAZING_COS))
     used, local = np.unique(faces[ext], return_inverse=True)
     fid, _, cp, cn = closest_on_mesh(points, vertices[used], local.reshape(-1, 3).astype(np.int32))
@@ -390,7 +353,6 @@ def snap_exterior(points, vertices, faces):
 
 
 def barycentric(p, t):
-    """Barycentric weights of p in triangle t, clipped to [0, 1], normalised (smpl_surface_retarget_common.py:762)."""
     v0, v1, v2 = t[1] - t[0], t[2] - t[0], p - t[0]
     d00, d01, d11 = float(v0 @ v0), float(v0 @ v1), float(v1 @ v1)
     d20, d21 = float(v2 @ v0), float(v2 @ v1)
@@ -403,7 +365,6 @@ def barycentric(p, t):
 
 
 def joint_segment(name: str) -> str:
-    """Segment of a skeleton joint by its name (retarget_body_segment_surface.py:863-885)."""
     n = name.lower()
     side = "left" if n.startswith("left") else "right" if n.startswith("right") else ""
     if side:
@@ -417,8 +378,6 @@ def joint_segment(name: str) -> str:
 
 
 def select_slots(part, table=SEGMENT_TABLE):
-    """``sample_slots`` slots per segment of ``table``, drawn in part-id order (retarget_body_segment_surface.py:
-    936-954, retarget_body_segment_surface_character.py:190-208)."""
     rng = np.random.default_rng(SLOT_SEED)
     out = []
     for i, (count, _, _) in enumerate(table.values()):
@@ -429,10 +388,6 @@ def select_slots(part, table=SEGMENT_TABLE):
 
 
 def soma_fields(F, face_ids, bary, n_center, robot_height) -> dict:
-    """The fields of soma_targets.npz but ``slot_ids`` for slots on faces ``face_ids`` of the skin faces ``F`` at
-    weights ``bary``: each slot's face, the faces that share the edge or vertex of a slot on one (``normal_slot``), nR,
-    the slot's robot normal ``n_center`` in skin axes, ``robot_height`` and ``soma_to_retarget``, each with its
-    ``doc__`` entry."""
     ns, nf = [], []
     for k, (f, b) in enumerate(zip(face_ids, bary)):
         keep = F[f][b >= TIE_BARY]
@@ -457,7 +412,6 @@ def soma_fields(F, face_ids, bary, n_center, robot_height) -> dict:
 
 
 def character_segment(label: str) -> int:
-    """Segment id of a character face labelled "<body> <geom>" (retarget_body_segment_surface_character.py:130-163)."""
     label = label.lower()
     for i, name in enumerate(CHARACTER_TABLE):
         if name in label:
@@ -474,9 +428,6 @@ def character_segment(label: str) -> int:
 
 
 def robot_fields(model, data, mesh, points, parts, table) -> dict:
-    """Robot slot fields of the slots of segments ``parts`` at robot points ``points`` (centre-body frame): each snaps
-    to its nearest point of the exterior faces of the visual meshes ``mesh`` (``robot_mesh``) at the rest pose
-    ``data``, takes that face's normal and rides the root of its body's weld group; ``table`` gives its costs."""
     rv, rf, rgeom, cpos, crot = mesh
     rfid, rcp, rcn = snap_exterior(points, rv, rf)
     world = rcp.astype(np.float64) @ crot.T + cpos
@@ -497,19 +448,12 @@ def robot_fields(model, data, mesh, points, parts, table) -> dict:
 
 
 def bind_parc(asset_dir: Path, char_xml: Path, seed: int) -> None:
-    """UMR's character chain (humanoid_retarget_pipeline_character.py:202-324, retarget_character_to_humanoid_surface_
-    vector.py:410-553, character_surface_retarget_common.py:181-328) for PARC's character, the MimicKit humanoid
-    ``char_xml`` at its qpos0 T-pose: both point clouds in their own MuJoCo frames (z up; the character's about its
-    pelvis, the robot's about its centre body; humanoid_retarget_defaults_humanoid_character.json:9-28), template sort
-    z, y, x (:47), each source slot labelled by the "<body> <geom>" of its face (``character_segment``) and picked and
-    weighted by CHARACTER_TABLE. Writes ASSET_DIR/PARC_FILE; ``height_scale`` is a ratio of
-    z extents."""
     slots = dict(np.load(asset_dir / "retarget_slots.npz"))
     model = mujoco.MjModel.from_xml_path(str(asset_dir / str(slots["model_file"])))
     data = rest_data(model, slots)
     rv, rf, rgeom, cpos, crot = robot_mesh(model, data, str(slots["center_body"]))
     spec = mujoco.MjSpec.from_file(str(char_xml))
-    for g in spec.worldbody.geoms:   # PARC's floor, whose material the file does not define
+    for g in spec.worldbody.geoms:
         spec.delete(g)
     cm = spec.compile()
     cd = mujoco.MjData(cm)
@@ -552,14 +496,13 @@ def main() -> None:
     model = mujoco.MjModel.from_xml_path(str(args.asset_dir / str(slots["model_file"])))
     data = rest_data(model, slots)
     mesh = robot_mesh(model, data, str(slots["center_body"]))
-    rv_smpl = mesh[0] @ SMPL_TO_ROBOT   # the robot mesh in the SMPL frame
+    rv_smpl = mesh[0] @ SMPL_TO_ROBOT
     sp, sfid = sample_surface(sv, sf, SKIN_SEED, exterior=False)
     rp, rfid = sample_surface(rv_smpl, mesh[1], ROBOT_SEED, exterior=True)
     print(f"dataset: skin {len(sv)} vertices, robot {len(mesh[0])} vertices", flush=True)
     skin_slots, robot_slots = train(np.stack([sp, rp]), [(sv, sf, sfid), (rv_smpl, mesh[1], rfid)], args.seed)
 
     fid, bary, cp, _ = closest_on_mesh(skin_slots, sv, sf)
-    # segment of each skin slot: that of its nearest template joint (retarget_body_segment_surface.py:846-903)
     seg = np.array([PART_ID[joint_segment(str(n))] for n in rig["public_joint_names"]], dtype=np.int32)
     part = seg[cKDTree(rig["template_joints"]).query(cp, k=1)[1]]
     sel = select_slots(part)
@@ -572,7 +515,6 @@ def main() -> None:
                                     "this order."),
     })
     np.savez_compressed(args.asset_dir / "retarget_slots.npz", **slots)
-    # robot height: the y-extent of its dataset points (UMR resolve_robot_height)
     soma = soma_fields(sf, fid[sel], bary[sel], robot["bind_world_normals"] @ mesh[4], np.ptp(rp[:, 1]))
     soma["slot_ids"] = sel
     soma["doc__slot_ids"] = np.asarray("(K,) int32. The slot ids of retarget_slots.npz, in its order")

@@ -1,4 +1,3 @@
-// SOMA source kernels of datasets.soma: the BVH motion rows of read_bvh and slot_normals in numpy's order (fp.hpp).
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -12,22 +11,17 @@
 #include "fp.hpp"
 
 namespace {
-
-// soma._unit of one 3-vector.
 void unit(double x[3]) {
   double n = roto::fp::norm3_row(x);
   for (int i = 0; i < 3; i++) x[i] = x[i] / n;
 }
 
-// np.cross(a, b) of two 3-vectors.
 void cross(const double *a, const double *b, double *c) {
   c[0] = a[1] * b[2] - a[2] * b[1];
   c[1] = a[2] * b[0] - a[0] * b[2];
   c[2] = a[0] * b[1] - a[1] * b[0];
 }
 
-// soma.slot_normals of posed vertices v (F, V, 3) -> (F, K, 3). Per face n (corners fv (N, 3), slot (N,)), the unit
-// vector of face_frames(corners) @ m[n]; per slot, the unit sum of its faces' vectors, added from zero in face order.
 roto::Out slot_normals(roto::Stack v, roto::Arr<int64_t, -1, 3> fv, roto::In<-1, 3> m, roto::Ints slot, size_t K) {
   using roto::fp::einsum_last;
   size_t F = v.shape(0), V = v.shape(1), N = fv.shape(0);
@@ -65,15 +59,11 @@ roto::Out slot_normals(roto::Stack v, roto::Arr<int64_t, -1, 3> fv, roto::In<-1,
 bool space(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f'; }
 bool numeric(char c) { return (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '+' || c == 'e' || c == 'E'; }
 
-// strtod of the "C" locale, whatever LC_NUMERIC the process holds.
 double c_strtod(const char *s, char **stop) {
   static const locale_t c = newlocale(LC_NUMERIC_MASK, "C", static_cast<locale_t>(nullptr));
   return strtod_l(s, stop, c);
 }
 
-// The number lines of text as an (n, width) array of T, or None when a line holds another count of values or a token
-// that is not a plain decimal number. strtod rounds each number to the nearest double; float32 rows then round to the
-// nearest float.
 template <class T>
 nb::object rows_of(const std::string &text, size_t width) {
   std::vector<T> out;
@@ -92,7 +82,7 @@ nb::object rows_of(const std::string &text, size_t width) {
         e++;
       }
       char *stop = nullptr;
-      double v = c_strtod(q, &stop);      // stops at e or before: the character at e is white space or the final NUL
+      double v = c_strtod(q, &stop);
       if (stop != e) return nb::none();
       out.push_back(static_cast<T>(v));
       count++;
@@ -106,7 +96,7 @@ nb::object rows_of(const std::string &text, size_t width) {
   return nb::cast(roto::to_array(out, {rows, width}));
 }
 
-}  // namespace
+}
 
 void bind_bvh(nb::module_ &m) {
   auto bvh_rows = [](const std::string &text, size_t width, bool float64) {
@@ -118,3 +108,4 @@ void bind_bvh(nb::module_ &m) {
   m.def("slot_normals", &slot_normals, nb::arg("v"), nb::arg("face_vertices"), nb::arg("m"), nb::arg("face_slot"),
         nb::arg("slots"), "soma.slot_normals of posed vertices v (F, V, 3) -> (F, slots, 3).");
 }
+

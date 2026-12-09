@@ -1,6 +1,3 @@
-"""The public API: the lazy names of the roto package, the import rules of the layers, the robot names of load_robot,
-and the clip readers with their ground (the floor plane for a SOMA clip, the terrain boxes of a PARC clip). The PARC
-test needs ROTO_PARC."""
 import subprocess
 import sys
 
@@ -14,9 +11,9 @@ from roto.datasets import parc, soma
 from roto.retarget import ROBOTS, build_problem, load_robot
 from roto.retarget.problem import ASSET_DIR, REPO_ROOT
 
-RUNNING = conftest.PARC / "initial" / "running" / "dm_beyond_running_000.pkl"   # an original with a terrain copy
+RUNNING = conftest.PARC / "initial" / "running" / "dm_beyond_running_000.pkl"
 CORE = "roto.kin, roto.collision, roto.ground, roto.hull, roto.ocp"
-ABOVE = {"roto": ("roto.",), CORE: ("roto.retarget", "roto.datasets", "roto.cli"),   # the modules a layer must not load
+ABOVE = {"roto": ("roto.",), CORE: ("roto.retarget", "roto.datasets", "roto.cli"),
          "roto.retarget": ("roto.datasets", "roto.cli")}
 
 
@@ -32,9 +29,6 @@ def test_every_root_name_is_the_object_of_roto_retarget():
 
 @pytest.mark.parametrize("modules", ABOVE, ids=["roto", "core", "retarget"])
 def test_a_layer_loads_no_module_above_it(modules):
-    """Layer import rules (docs/development.md, Layout): ``import roto`` loads no package module, the core modules
-    none of roto.retarget, roto.datasets or roto.cli, roto.retarget none of roto.datasets or roto.cli. Each check runs
-    in a fresh process because conftest loads every layer into this one."""
     code = f"import sys, {modules}; roto.__version__; print(*sys.modules)"
     loaded = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True).stdout.split()
     assert set(modules.split(", ")) <= set(loaded) and [m for m in loaded if m.startswith(ABOVE[modules])] == []
@@ -53,7 +47,7 @@ def test_the_default_robot_is_the_a3():
 def test_an_unknown_robot_raises_and_lists_the_names(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match=f"^g1: no robot name \\({', '.join(ROBOTS)}\\) and no asset directory$"):
         load_robot("g1")
-    monkeypatch.setattr("roto.retarget.problem.REPO_ROOT", tmp_path)   # an install outside the source checkout
+    monkeypatch.setattr("roto.retarget.problem.REPO_ROOT", tmp_path)
     with pytest.raises(ValueError, match="unitree_g1: not found .*checkout"):
         load_robot("unitree_g1")
     with pytest.raises(ValueError, match="no asset directory"):
@@ -62,9 +56,6 @@ def test_an_unknown_robot_raises_and_lists_the_names(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("name", ["a3_ultra_t3d0", "unitree_g1"])
 def test_a_soma_clip_on_a_robot_with_feet_stands_on_the_floor(tmp_path, name):
-    """soma.load_clip of the fixture BVH: the floor plane under the source shifted by its floor estimate on the human
-    times the source scale, the file stem and info bvh, scale and source_floor; its problem is that of
-    problem_from_bvh."""
     robot = load_robot(name)
     bvh = conftest.write_fixture_bvh(tmp_path / "fixture clip.bvh")
     clip, rig = soma.load_clip(bvh, robot, conftest.RIG), soma.bound_rig(robot, conftest.RIG)
@@ -92,7 +83,6 @@ def test_a_parc_clip_stands_on_its_terrain():
 
 
 def test_solve_clip_of_a_source_without_foot_tracks(tmp_path):
-    """solve_clip of a Source with (T, 0, 3) toe and heel tracks writes its npz; the QA record has no slip."""
     robot, T = load_robot("unitree_g1"), 3
     src = roto.Source(30.0, np.repeat(robot.slots["bind_world_pos"][None], T, axis=0),
                       np.repeat(robot.slots["bind_world_normals"][None], T, axis=0), np.zeros((T, 0, 3)),
@@ -100,6 +90,6 @@ def test_solve_clip_of_a_source_without_foot_tracks(tmp_path):
     rec = roto.solve_clip(roto.Clip(src, "still", {}), robot, tmp_path / "still.npz")
     assert np.isnan(rec["qa"]["slip_cms"]) and (tmp_path / "still.npz").is_file()
     absent = roto.Clip(src, "still", {}, files={"absent": tmp_path / "absent"})
-    with pytest.raises(FileNotFoundError):   # a missing input file raises before the solve
+    with pytest.raises(FileNotFoundError):
         roto.solve_clip(absent, robot, tmp_path / "absent.npz")
     assert not (tmp_path / "absent.npz").exists()

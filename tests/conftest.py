@@ -1,6 +1,3 @@
-"""Shared paths, fixtures and helpers. Tests on real data read their data from environment variables
-(docs/development.md, Tests); with the variable unset or the data absent they skip with a reason ending in
-"(set ROTO_<VAR>)"."""
 import functools
 import importlib.util
 import json
@@ -19,21 +16,18 @@ from roto.retarget.problem import REPO_ROOT
 
 
 def data_path(var: str) -> Path:
-    """The path in the environment variable ``var``; unset or empty, a path under os.devnull, which never exists."""
     return Path(os.environ.get(var) or Path(os.devnull, var))
 
 
-BVH_ROOT = data_path("ROTO_BVH")                 # the BONES-SEED SOMA BVH tree, <date>/<key>.bvh
-PARC = data_path("ROTO_PARC")                    # PARC's dec_release directory
-# the BONES-SEED clip of each role of the tests on BVH_ROOT: ROTO_CLIPS="<role>=<date>__<key>,..."
+BVH_ROOT = data_path("ROTO_BVH")
+PARC = data_path("ROTO_PARC")
 CLIPS = dict(pair.strip().split("=", 1) for pair in os.environ.get("ROTO_CLIPS", "").split(",") if pair.strip())
-FIXTURE_NPZ = Path(__file__).parent / "data" / "soma_ref.npz"   # the synthetic clip (tools/build_fixture_clip.py)
-RIG = Path(__file__).parent / "data" / "soma_rig.npz"            # its SOMA rig: the MHR mean identity
+FIXTURE_NPZ = Path(__file__).parent / "data" / "soma_ref.npz"
+RIG = Path(__file__).parent / "data" / "soma_rig.npz"
 
 
 @functools.cache
 def load_tool(name: str) -> types.ModuleType:
-    """The module of tools/<name>.py."""
     spec = importlib.util.spec_from_file_location(name, REPO_ROOT / "tools" / f"{name}.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -41,24 +35,19 @@ def load_tool(name: str) -> types.ModuleType:
 
 
 def write_fixture_bvh(path: Path) -> Path:
-    """Writes the 160-frame fixture BVH of tests/data/soma_ref.npz (tools/build_fixture_clip.py) to ``path``."""
     path.write_text(str(np.load(FIXTURE_NPZ)["bvh"]))
     return path
 
 
 def fixture_problem(tmp_path: Path, robot: Robot) -> Problem:
-    """Problem of the fixture clip on ``robot`` with its rig RIG; its BVH is written into ``tmp_path``."""
     return problem_from_bvh(write_fixture_bvh(tmp_path / "fixture.bvh"), robot, RIG)
 
 
 def fixture_frames(robot: Robot) -> int:
-    """Output frame count of the fixture clip on ``robot``: 160 BVH frames at 120 fps, 159 / 4 frame steps at 30 fps
-    at the scale 1."""
     return int(np.floor(159 / 4 * np.sqrt(bound_rig(robot, RIG)["smpl_scale"]))) + 1
 
 
 def check_fixture_output(path, robot: Robot) -> None:
-    """Checks the CLI npz of the fixture clip: qpos, hard violations, QA flags and asset versions."""
     z = np.load(path)
     nq = kin.load_model(robot.model_path).nq
     assert z["qpos"].dtype == np.float32 and z["qpos"].shape == (fixture_frames(robot), nq)
@@ -72,7 +61,6 @@ def check_fixture_output(path, robot: Robot) -> None:
 
 
 def central_difference(model: mujoco.MjModel, q: np.ndarray, fn, eps: float = 1e-6) -> np.ndarray:
-    """Central differences (..., nv) of ``fn(q)`` along every tangent direction of ``q`` (mj_integratePos)."""
     cols = []
     for j in range(model.nv):
         dq = np.zeros(model.nv)
@@ -85,8 +73,6 @@ def central_difference(model: mujoco.MjModel, q: np.ndarray, fn, eps: float = 1e
 
 
 def box_mesh(lo, hi) -> tuple[np.ndarray, np.ndarray]:
-    """Vertices (8, 3) and outward-wound triangles (12, 3) of the axis-aligned box [lo, hi]; triangles 2 k and 2 k + 1
-    form face k."""
     V = np.array([[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])], dtype=float)
     F = np.array([[0, 1, 3], [0, 3, 2], [4, 6, 7], [4, 7, 5], [0, 4, 5], [0, 5, 1],
                   [2, 3, 7], [2, 7, 6], [0, 2, 6], [0, 6, 4], [1, 5, 7], [1, 7, 3]])
@@ -94,7 +80,6 @@ def box_mesh(lo, hi) -> tuple[np.ndarray, np.ndarray]:
 
 
 def box_distance(x: np.ndarray, lo, hi) -> tuple[np.ndarray, np.ndarray]:
-    """Exact signed distance (n,) and outward normal (n, 3) of the points x (n, 3) to the axis-aligned box [lo, hi]."""
     c, h = (np.asarray(lo) + hi) / 2, (np.asarray(hi) - lo) / 2
     y = x - c
     a = np.abs(y) - h
@@ -108,8 +93,6 @@ def box_distance(x: np.ndarray, lo, hi) -> tuple[np.ndarray, np.ndarray]:
 
 
 def dense_gradient(prob) -> np.ndarray:
-    """Gradient at the zero step over z = [dq_0; ...; dq_N] of the step QP cost of ``prob`` (stage costs, second
-    differences and contact model): the linear term of the dense reference of tests/test_ocp.py."""
     T, nv = len(prob.stages), prob.nv
     g = np.array([st.g for st in prob.stages], dtype=float)
     for k in range(1, T - 1):
@@ -125,7 +108,6 @@ def dense_gradient(prob) -> np.ndarray:
 
 
 def random_pose(model: mujoco.MjModel, rng: np.random.Generator, spread: float, turn: bool = False) -> np.ndarray:
-    """qpos0 with every hinge uniform in [-spread, spread] rad; with ``turn`` also a uniform root orientation."""
     q = np.array(model.qpos0)
     if turn:
         q[3:7] = rng.normal(size=4)
@@ -140,8 +122,6 @@ def robot() -> Robot:
 
 
 def clip_problem(role: str) -> Problem:
-    """Problem of the BVH clip of ``role`` in CLIPS under BVH_ROOT with the SOMA rig of ``roto prepare``; skips the
-    test when the role has no clip or its file is absent."""
     if role not in CLIPS:
         pytest.skip(f"no clip for the role {role} (set ROTO_CLIPS)")
     date, key = CLIPS[role].split("__", 1)
@@ -153,5 +133,4 @@ def clip_problem(role: str) -> Problem:
 
 @pytest.fixture(scope="module")
 def model() -> mujoco.MjModel:
-    """The model of the default robot."""
     return kin.load_model(robot().model_path)

@@ -44,15 +44,13 @@ from roto.collision import MIN_JOINT_DISTANCE  # noqa: E402
 from roto.hull import Hull  # noqa: E402
 from roto.kin import is_collision_geom, visual_meshes  # noqa: E402
 
-DROP_TOL = 0.003       # a body whose visual surface lies within this of its neighbours' colliders is dropped
-GRID, GRID_JOINTS, RANDOM_CONFIGS = 5, 3, 300   # drop test: joint grid
-COVER_SPACING = 0.001  # spacing of the visual-surface samples of the drop test
-FAR = 0.02             # distances of the drop test are capped here
+DROP_TOL = 0.003
+GRID, GRID_JOINTS, RANDOM_CONFIGS = 5, 3, 300
+COVER_SPACING = 0.001
+FAR = 0.02
 
 
 def face_samples(V: np.ndarray, F: np.ndarray, spacing: float) -> tuple[np.ndarray, np.ndarray]:
-    """Points (n, 3) of every triangle on a barycentric lattice whose steps are at most ``spacing`` along each edge,
-    and the triangle of each (n,)."""
     tri = V[F]
     edge = np.linalg.norm(tri - np.roll(tri, 1, axis=1), axis=2).max(axis=1)
     k = np.maximum(np.ceil(edge / spacing).astype(int), 1)
@@ -68,8 +66,6 @@ def face_samples(V: np.ndarray, F: np.ndarray, spacing: float) -> tuple[np.ndarr
 
 
 def plane_bound(h, X):
-    """Largest plane value of the points X (body frame of the hull h), clipped to [0, FAR]: 0 inside, a lower bound
-    of the distance outside."""
     d = np.zeros(len(X))
     for i in range(0, len(X), 8192):
         d[i:i + 8192] = (X[i:i + 8192] @ h.nrm.T + h.off).max(axis=1)
@@ -77,8 +73,6 @@ def plane_bound(h, X):
 
 
 def outside(h, X):
-    """Distance of the points X (body frame of the hull h) outside it, 0 inside, capped at FAR; above DROP_TOL a
-    lower bound (the largest plane value)."""
     d = plane_bound(h, X)
     near = np.flatnonzero((d > 0.0) & (d <= DROP_TOL))
     if len(near):
@@ -86,12 +80,11 @@ def outside(h, X):
     return d
 
 
-# ---------------------------------------------------------------- the robot
 class Robot:
     def __init__(self, model):
         m = self.m = model
         self.weld, self.parent = np.asarray(m.body_weldid).astype(int), np.asarray(m.body_parentid).astype(int)
-        self.anc = [[] for _ in range(m.nbody)]   # rigid-group roots above every body, its own first
+        self.anc = [[] for _ in range(m.nbody)]
         for b in range(1, m.nbody):
             x = int(self.weld[b])
             while x != 0:
@@ -110,7 +103,7 @@ class Robot:
                 R = Rotation.from_quat(m.geom_quat[g], scalar_first=True).as_matrix()
                 vis.setdefault(b, []).append((v @ R.T + m.geom_pos[g], F))
         self.bodies = sorted(vis)
-        self.hulls = {}   # {body: hull vertices in the body frame}
+        self.hulls = {}
         self.surface = {}
         for b in self.bodies:
             P = np.concatenate([V for V, _ in vis[b]])
@@ -123,7 +116,6 @@ class Robot:
         self.ends = {b for b in self.bodies if self.weld[b] not in below}
 
     def dist(self, a, b):
-        """Joints between bodies a and b on the tree of rigid groups."""
         common = next((len(self.anc[b]) - j for j, x in enumerate(self.anc[b]) if x in self.anc[a]), 0)
         return len(self.anc[a]) + len(self.anc[b]) - 2 * common
 
@@ -131,7 +123,6 @@ class Robot:
         return (a, b) not in self.skip and self.dist(a, b) >= MIN_JOINT_DISTANCE
 
     def configs(self, b, nbr):
-        """(qpos addresses, values) of the drop-test grid of body b and its neighbours."""
         m, groups = self.m, {self.weld[b]} | {self.weld[n] for n in nbr if self.weld[self.parent[self.weld[n]]]
                                                 == self.weld[b]}
         J = [j for j in range(m.njnt) if m.jnt_bodyid[j] in groups and m.jnt_type[j] in (2, 3)]
@@ -144,8 +135,6 @@ class Robot:
         return m.jnt_qposadr[J], cf
 
     def cover(self, b, cols):
-        """(largest distance of the visual surface of body b outside the colliders ``cols`` {body: Hull} of its
-        neighbours over the drop-test grid, stopped once above DROP_TOL; neighbours; orphan partners)."""
         nbr = sorted((n for n in cols if n != b and self.dist(b, n) <= 1), key=lambda n: self.dist(b, n))
         adr, cf = self.configs(b, nbr)
         d = mujoco.MjData(self.m)
@@ -156,7 +145,7 @@ class Robot:
             mujoco.mj_kinematics(self.m, d)
             W = self.surface[b] @ d.xmat[b].reshape(3, 3).T + d.xpos[b]
             o = np.full(len(W), FAR)
-            for n in nbr:   # the plane bounds first: a point above DROP_TOL on all of them ends the test
+            for n in nbr:
                 X = (W - d.xpos[n]) @ d.xmat[n].reshape(3, 3)
                 o = np.minimum(o, plane_bound(cols[n], X))
             if o.max() > DROP_TOL:
@@ -164,7 +153,7 @@ class Robot:
                 break
             o = np.full(len(W), FAR)
             for n in nbr:
-                live = np.flatnonzero(o > 0.0)   # the points that no collider so far holds
+                live = np.flatnonzero(o > 0.0)
                 X = (W[live] - d.xpos[n]) @ d.xmat[n].reshape(3, 3)
                 o[live] = np.minimum(o[live], outside(cols[n], X))
             worst = max(worst, float(o.max()))
@@ -174,7 +163,7 @@ class Robot:
         return worst, nbr, orphan
 
 
-_R = {}   # the state that the forked workers of drop read
+_R = {}
 
 
 def _cover(b):
@@ -182,7 +171,6 @@ def _cover(b):
 
 
 def drop(robot, cols, jobs):
-    """Step 2 -> (dropped bodies, {body: (cover, note)})."""
     _R.update(robot=robot, cols=cols)
     with get_context("fork").Pool(jobs) as pool:
         first = dict(pool.map(_cover, [b for b in cols if b not in robot.ends], chunksize=1))
@@ -206,7 +194,6 @@ def drop(robot, cols, jobs):
     return dropped, log
 
 
-# ---------------------------------------------------------------- the MJCF
 def fmt(x) -> str:
     return " ".join(np.format_float_positional(round(float(v), 9) + 0.0, precision=9, trim="-") for v in np.ravel(x))
 
@@ -216,11 +203,10 @@ GEOMETRY = {"name", "type", "mesh", "pos", "quat", "size", "fromto", "euler", "a
 
 
 def insert(parent, pos, new):
-    """Insert the elements ``new`` into ``parent`` at child position ``pos``, indented as their siblings."""
     kids = list(parent)
     sib = kids[pos - 1].tail if pos else parent.text
     close = None
-    if pos == len(kids):   # after the last child, whose tail closes the parent
+    if pos == len(kids):
         sib, close = (kids[-2].tail if len(kids) > 1 else parent.text), kids[-1].tail
         kids[-1].tail = sib
     for i, el in enumerate(new):
@@ -231,7 +217,6 @@ def insert(parent, pos, new):
 
 
 def remove(parent, el):
-    """Remove ``el`` from ``parent``; a last child leaves its closing tail to the child before it."""
     kids = list(parent)
     if kids[-1] is el and len(kids) > 1:
         kids[-2].tail = el.tail
@@ -239,8 +224,6 @@ def remove(parent, el):
 
 
 def write(path, out, model, hulls, dropped):
-    """Replace the collision geoms of the MJCF ``path`` by the hulls {body: vertices} -> ``out``; the hulls of the
-    ``dropped`` bodies collide with no geom."""
     free = next(1 << k for k in range(32) if not (np.bitwise_or.reduce(model.geom_conaffinity) >> k) & 1)
     head, root = read_mjcf(path)
     els = {el.get("name"): el for el in root.find("worldbody").iter("body")}
@@ -254,7 +237,7 @@ def write(path, out, model, hulls, dropped):
         for g, gel in zip(geoms, gels):
             if is_collision_geom(model, g):
                 a = {k: v for k, v in gel.attrib.items() if k not in GEOMETRY}
-                if model.geom_conaffinity[g]:   # not the collider of a dropped body
+                if model.geom_conaffinity[g]:
                     attrs.setdefault(b, a)
                     template = template or a
                 where.setdefault(b, list(el).index(gel))
@@ -263,7 +246,7 @@ def write(path, out, model, hulls, dropped):
                 remove(el, gel)
     names = {b: f"{model.body(b).name}_collision_0" for b in hulls}
     used = {g.get("mesh") for g in root.iter("geom")}
-    for mel in list(asset.findall("mesh")):   # meshes of the old collision geoms, and unused ones of a new name
+    for mel in list(asset.findall("mesh")):
         if mel.get("name") in removed_meshes | set(names.values()) and mel.get("name") not in used:
             remove(asset, mel)
     for b, n in names.items():

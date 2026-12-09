@@ -1,6 +1,3 @@
-// Dense kernels for blocks of a few dozen rows (the frames of the step QP, qp.hpp): column-major storage with any
-// leading dimension, AVX2 and FMA. Every kernel reduces to one product, C -= A B' (add: C += A B'), that keeps
-// twelve sums in registers. A matrix of fewer than four rows takes a plain loop.
 #pragma once
 
 #include <algorithm>
@@ -9,9 +6,6 @@
 #include <immintrin.h>
 
 namespace roto::dense {
-
-// C -= A B' on 4 NR rows and NC columns: A (4 NR, k) at lda, B (NC, k) at ldb. keep: the leading rows of the block
-// that stay as they are (a last block that overlaps the block before it).
 template <int NR, int NC>
 inline void block(const double *A, long lda, const double *B, long ldb, long k, double *C, long ldc, int keep, bool add) {
   __m256d acc[NC][NR];
@@ -47,8 +41,6 @@ inline void block_cols(long nc, const double *A, long lda, const double *B, long
   }
 }
 
-// The rows [i0, m) of C (m, nc <= 4) -= A (m, k) B' (B: nc, k). upper: A is upper triangular, so the rows from i on
-// start at its column i.
 inline void strip(long i0, long m, long nc, long k, const double *A, long lda, const double *B, long ldb, double *C,
                   long ldc, bool upper, bool add = false) {
   if (m < 4) {
@@ -78,21 +70,17 @@ inline void strip(long i0, long m, long nc, long k, const double *A, long lda, c
     });
 }
 
-// C (m, n) -= A (m, k) B' (B: n, k).
 inline void gemm_nt(long m, long n, long k, const double *A, long lda, const double *B, long ldb, double *C, long ldc,
                     bool upper = false) {
   for (long j = 0; j < n; j += 4) strip(0, m, std::min(4L, n - j), k, A, lda, B + j, ldb, C + j * ldc, ldc, upper);
 }
 
-// The lower triangle of C (m, m) -= A A' (A: m, k); the entries above the diagonal inside a block of four columns
-// change too.
 inline void syrk_ln(long m, long k, const double *A, long lda, double *C, long ldc, bool upper = false,
                     bool add = false) {
   for (long j = 0; j < m; j += 4)
     strip(j, m, std::min(4L, m - j), k, A, lda, A + j, lda, C + j * ldc, ldc, upper, add);
 }
 
-// B (m, n) <- B L^-T for the lower triangle of L (n, n). upper: B is upper triangular (a diagonal, say) and stays so.
 inline void trsm_rlt(long m, long n, const double *L, long ldl, double *B, long ldb, bool upper = false) {
   for (long j = 0; j < n; j += 4) {
     const long nc = std::min(4L, n - j), rows = upper ? std::min(m, j + nc) : m;
@@ -109,7 +97,6 @@ inline void trsm_rlt(long m, long n, const double *L, long ldl, double *B, long 
   }
 }
 
-// The lower triangle of A (n, n) <- its Cholesky factor -> whether A is positive definite.
 inline bool potrf_l(long n, double *A, long lda) {
   for (long j = 0; j < n; j += 4) {
     const long nc = std::min(4L, n - j);
@@ -129,13 +116,11 @@ inline bool potrf_l(long n, double *A, long lda) {
   return true;
 }
 
-inline double sum4(__m256d v) {   // (v0 + v1) + (v2 + v3)
+inline double sum4(__m256d v) {
   const __m128d lo = _mm256_castpd256_pd128(v), hi = _mm256_extractf128_pd(v, 1);
   return _mm_cvtsd_f64(_mm_add_sd(_mm_hadd_pd(lo, lo), _mm_hadd_pd(hi, hi)));
 }
 
-// y (m) = A' x (mode 0), y += A' x (mode 1) or y -= A' x (mode -1) for A (n, m) and x (n): the columns of A times
-// x, four columns at a time.
 inline void dots(long n, long m, const double *A, long lda, const double *x, double *y, int mode) {
   const long n4 = n & ~3L;
   auto put = [&](double *out, double r) { *out = mode == 0 ? r : mode > 0 ? *out + r : *out - r; };
@@ -164,7 +149,6 @@ inline void dots(long n, long m, const double *A, long lda, const double *x, dou
   }
 }
 
-// y (n) += sign A x for A (n, m) and x (m): the columns of A scaled by x, four columns at a time.
 inline void axpys(long n, long m, const double *A, long lda, const double *x, double *y, double sign) {
   const long n4 = n & ~3L;
   long j = 0;
@@ -190,7 +174,6 @@ inline void axpys(long n, long m, const double *A, long lda, const double *x, do
   }
 }
 
-// x (n) <- L^-1 x for the lower triangle of L (n, n); inv: the reciprocals of its diagonal. Four columns at a time.
 inline void trsv_ln(long n, const double *L, long ldl, const double *inv, double *x) {
   for (long j = 0; j < n; j += 4) {
     const long w = std::min(4L, n - j);
@@ -203,7 +186,6 @@ inline void trsv_ln(long n, const double *L, long ldl, const double *inv, double
   }
 }
 
-// x (n) <- L^-T x.
 inline void trsv_lt(long n, const double *L, long ldl, const double *inv, double *x) {
   for (long end = n; end > 0;) {
     const long j = std::max(end - 4, 0L), w = end - j;
@@ -218,4 +200,5 @@ inline void trsv_lt(long n, const double *L, long ldl, const double *inv, double
   }
 }
 
-}  // namespace roto::dense
+}
+

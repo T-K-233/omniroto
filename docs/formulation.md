@@ -204,7 +204,7 @@ frame that this solve leaves in the ground shifts clear ([Ground](#ground)) befo
 | `ground_margin` | 0.001 m | `coll_margin` | 0.01 m |
 | `max_iter` | 30 | `w_coll` | 1e4 |
 
-The `SqpConfig` docstring defines each setting; solver internals are module constants of `retarget/` (`config.py`,
+The [API reference](api.rst) defines each setting; solver internals are module constants of `retarget/` (`config.py`,
 `solver.py`, `warm.py`, `contacts.py`) and `ocp.py`.
 
 ## Sources

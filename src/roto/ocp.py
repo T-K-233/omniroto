@@ -1,18 +1,3 @@
-"""The step QPs: the whole-trajectory QP of the SQP (``solve_step``) and the one-frame QP of the warm start
-(``solve_frame_qp``), in the steps dq_k of the frames k = 0..T-1 themselves.
-
-Stage cost 0.5 dq_k' H_k dq_k + g_k' dq_k, plus for 0 < k < T-1 the second difference
-  0.5 ||Lam^(1/2) (dq_{k+1} - 2 dq_k + dq_{k-1} + c_k)||^2.
-The contact rows (k < T-1) add their Gauss-Newton model in a = con_C dq_k + con_D dq_{k+1},
-  -con_grad' a + 0.5 a' diag(con_curv) a.
-Box on all dq_k entries: joint range intersected with the trust region. The velocity rows
-  lo <= dq_{k+1}[h] - dq_k[h] <= hi on the hinges (hard).
-Rows of stage k: hard rows (C dq_k >= l: ground rows, then tendon rows), collision rows (C dq_k >= l, soft L1 with a
-weight per row).
-
-The Hessian is block-pentadiagonal in the frames. A primal-dual interior-point method (Mehrotra's
-predictor-corrector) factors it frame by frame (``roto._core.band_qp``, cpp/qp.hpp).
-"""
 import time
 from dataclasses import dataclass
 
@@ -20,33 +5,30 @@ import numpy as np
 
 from . import _core
 
-ROW_INSET = 0.1      # an unreachable hard row moves to this fraction inside its reachable range
+ROW_INSET = 0.1
 
 
 @dataclass
 class Stage:
-    """Dense pieces of one frame's linearisation (all in the tangent space of that frame)."""
-
-    H: np.ndarray                     # (nv, nv)
-    g: np.ndarray                     # (nv,)
-    lb: np.ndarray                    # (nv,) lower bound on dq (-inf on the root dofs)
-    ub: np.ndarray                    # (nv,) upper bound on dq
-    C_ground: np.ndarray               # (nf, nv): C_ground dq >= l_ground (hard)
-    l_ground: np.ndarray               # (nf,)
-    C_coll: np.ndarray                # (ni, nv): C_coll dq >= l_coll, soft L1 (collision pairs)
-    l_coll: np.ndarray                # (ni,)
-    w_coll: np.ndarray                # (ni,) L1 weight of each collision row
-    vel_lo: np.ndarray | None = None  # (nh,): lo <= dq_{k+1}[h] - dq_k[h] <= hi; None on the last frame
-    vel_hi: np.ndarray | None = None  # (nh,)
-    con_C: np.ndarray | None = None   # (nc, nv): contact rows a = con_C dq_k + con_D dq_{k+1}, residual r0 - a
-    con_D: np.ndarray | None = None   # (nc, nv); stage cost -con_grad' a + 0.5 a' diag(con_curv) a
-    con_grad: np.ndarray | None = None   # (nc,)
-    con_curv: np.ndarray | None = None   # (nc,); all four None without rows or on the last frame
-    C_ten: np.ndarray | None = None   # (nt, nv): C_ten dq >= l_ten (hard), the fixed-tendon ranges; None: no rows
-    l_ten: np.ndarray | None = None   # (nt,)
+    H: np.ndarray
+    g: np.ndarray
+    lb: np.ndarray
+    ub: np.ndarray
+    C_ground: np.ndarray
+    l_ground: np.ndarray
+    C_coll: np.ndarray
+    l_coll: np.ndarray
+    w_coll: np.ndarray
+    vel_lo: np.ndarray | None = None
+    vel_hi: np.ndarray | None = None
+    con_C: np.ndarray | None = None
+    con_D: np.ndarray | None = None
+    con_grad: np.ndarray | None = None
+    con_curv: np.ndarray | None = None
+    C_ten: np.ndarray | None = None
+    l_ten: np.ndarray | None = None
 
     def hard(self) -> tuple[np.ndarray, np.ndarray]:
-        """Hard rows (C, l), C dq >= l: the ground rows, then the tendon rows."""
         if self.C_ten is None or not len(self.C_ten):
             return self.C_ground, self.l_ground
         return np.vstack([self.C_ground, self.C_ten]), np.concatenate([self.l_ground, self.l_ten])
@@ -54,13 +36,11 @@ class Stage:
 
 @dataclass
 class OcpProblem:
-    """The trajectory step QP: one Stage per frame and the smoothness and trust-region data."""
-
     stages: list[Stage]
-    c: np.ndarray                     # (T, nv) second differences of the current iterate
-    lam: np.ndarray                   # (nv,) smoothness weights per dof
-    hinge_dof: np.ndarray             # (nh,) dof indices with velocity rows
-    delta: float                      # trust region half-width per dof
+    c: np.ndarray
+    lam: np.ndarray
+    hinge_dof: np.ndarray
+    delta: float
 
     @property
     def nv(self) -> int:
@@ -69,18 +49,16 @@ class OcpProblem:
 
 @dataclass
 class OcpResult:
-    dq: np.ndarray                    # (T, nv) step; zero when the solve fails
-    status: int                       # 0 on success (1: iteration cap, 2: not positive definite, -1: not finite)
-    iters: int                        # interior-point iterations
-    time_s: float                     # s, wall-clock of solve_step
-    note: str                         # status and residuals of a failed solve
-    pred: float                       # decrease of the QP objective at dq (``model_decrease``); 0 when the solve fails
-    slope: float                      # d pred / d delta: the trust-region box side multipliers summed; 0 on failure
+    dq: np.ndarray
+    status: int
+    iters: int
+    time_s: float
+    note: str
+    pred: float
+    slope: float
 
 
 def box(lb: np.ndarray, ub: np.ndarray, delta: float) -> tuple[np.ndarray, np.ndarray]:
-    """Step box (lx, ux) of a stage: [-delta, delta] intersected with [lb, ub]; a box entirely beyond delta collapses
-    to its bound nearest zero, outside the trust region."""
     lx, ux = np.maximum(lb, -delta), np.minimum(ub, delta)
     bad = lx > ux
     ux = np.where(bad & (lb > 0.0), lx, ux)
@@ -88,12 +66,6 @@ def box(lb: np.ndarray, ub: np.ndarray, delta: float) -> tuple[np.ndarray, np.nd
 
 
 def reachable(stage: Stage, delta: float) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Step box of ``stage`` at the trust region ``delta`` (``box``) and its hard rows C dq >= l (``Stage.hard``), each
-    l inside the range the box reaches -> (lx, ux, C, l). A row reaches at most r_max = sum_j max(C_j lx_j, C_j ux_j);
-    l > r_max becomes r_max - ROW_INSET (r_max - r_min). The rows of a second-order correction and of a warm-start
-    frame need not hold at the zero step; the other rows of a step QP hold there, its ground rows to within 1e-6 m
-    (``retarget.config.HARD_TOL``). Rows are checked one by one, so several rows together can still be infeasible
-    and the QP then fails."""
     lx, ux = box(stage.lb, stage.ub, delta)
     C, lo = stage.hard()
     a, b = C * lx, C * ux
@@ -102,9 +74,6 @@ def reachable(stage: Stage, delta: float) -> tuple[np.ndarray, np.ndarray, np.nd
 
 
 def model_decrease(prob: OcpProblem, dq: np.ndarray) -> float:
-    """Decrease m(0) - m(dq) of the QP objective m at the step ``dq`` (T, nv): stage costs, second differences, the
-    Gauss-Newton model of the contact rows and the L1 cost of the collision rows. m models the SQP merit locally; the
-    SQP stops on this predicted decrease (``retarget.solver.stationarity``)."""
     N = len(prob.stages) - 1
     m = 0.0
     for k, s in enumerate(prob.stages):
@@ -122,11 +91,9 @@ def model_decrease(prob: OcpProblem, dq: np.ndarray) -> float:
 
 
 def _pack(stages: list[Stage], delta: float, lam: np.ndarray, c: np.ndarray, hinge_dof) -> tuple:
-    """The arrays of ``_core.band_qp`` for the stages: ragged rows stacked with offsets, the boxes and hard rows of
-    ``reachable``."""
     st, T, nv = stages, len(stages), stages[0].H.shape[0]
     hinge = np.asarray(hinge_dof if any(s.vel_lo is not None for s in st[:-1]) else [], dtype=np.int64)
-    nh, far = len(hinge), np.full(len(hinge), 1e3)   # a stage without velocity rows: bounds out of reach
+    nh, far = len(hinge), np.full(len(hinge), 1e3)
     lx, ux, hard = np.zeros((T, nv)), np.zeros((T, nv)), []
     for k, s in enumerate(st):
         lx[k], ux[k], C, lo = reachable(s, delta)
@@ -153,8 +120,6 @@ def _pack(stages: list[Stage], delta: float, lam: np.ndarray, c: np.ndarray, hin
 
 
 def solve_step(prob: OcpProblem, threads: int = 1) -> OcpResult:
-    """The trajectory step QP from a cold start (``_core.band_qp``, cpp/qp.hpp) on ``threads`` threads, which do not
-    change the result. A failed solve returns status != 0 and a zero step, which the SQP rejects."""
     t0 = time.perf_counter()
     dq, status, iters, zl, zu, _, res = _core.band_qp(
         *_pack(prob.stages, prob.delta, prob.lam, prob.c, prob.hinge_dof), threads)
@@ -171,13 +136,6 @@ def solve_step(prob: OcpProblem, threads: int = 1) -> OcpResult:
 
 
 def solve_frame_qp(stage: Stage, delta: float) -> tuple[int, np.ndarray, float]:
-    """One frame's step QP, cold start -> (status, dq, lam_hard). lam_hard is the largest multiplier (lower minus
-    upper on a box side) of a hard row or of a box side that bounds the frame problem (joint range or velocity limit,
-    not the trust region); 0 on failure.
-
-    minimise 0.5 dq' H dq + g' dq + sum_i w_i max(l_i - C_i dq, 0) over the collision rows (w = stage.w_coll)
-    subject to the box and the hard rows C dq >= l (``reachable``). It reads H, g, lb, ub and the hard and collision
-    rows of ``stage``."""
     nv = stage.H.shape[0]
     dq, status, _, zl, zu, zh, _ = _core.band_qp(*_pack([stage], delta, np.zeros(nv), np.zeros((1, nv)), []), 1)
     if status != 0:

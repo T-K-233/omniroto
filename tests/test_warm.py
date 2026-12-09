@@ -1,4 +1,3 @@
-"""The sequential warm start (warm.py): its passes, the pick, the blend and the re-solve of a blended frame."""
 import itertools
 from dataclasses import replace
 
@@ -11,7 +10,7 @@ from roto import kin
 from roto.retarget import Solver, Source, SqpConfig, load_robot, problem_from_source, warm
 from roto.retarget.solver import GROUND_NEAR
 
-SIT = "sit"   # roles of conftest.CLIPS (docs/development.md, Tests)
+SIT = "sit"
 
 
 @pytest.fixture(scope="module")
@@ -24,19 +23,16 @@ def sit():
 def test_sequential_warm_start_converges_at_frame0_and_is_feasible_at_every_frame(sit):
     solver, q, info = sit
     f0 = solver.frame(0, q[0], False)
-    assert np.sqrt(2.0 * f0.point / float(solver.w_slot.sum())) < 0.05   # weighted slot error under 5 cm
-    assert f0.gp.h.min() >= solver.cfg.ground_margin - 1e-4                 # ground
-    assert min(solver.frame(t, q[t], False).dist.min() for t in range(len(q))) > 0.0   # no collision pair crosses
+    assert np.sqrt(2.0 * f0.point / float(solver.w_slot.sum())) < 0.05
+    assert f0.gp.h.min() >= solver.cfg.ground_margin - 1e-4
+    assert min(solver.frame(t, q[t], False).dist.min() for t in range(len(q))) > 0.0
     assert info["qp_failed"] == 0
-    assert np.all(np.abs(np.diff(q[:, solver.hinge_qpos], axis=0)) <= solver.vmax_frame + 1e-6)   # hard velocity bound
+    assert np.all(np.abs(np.diff(q[:, solver.hinge_qpos], axis=0)) <= solver.vmax_frame + 1e-6)
     qh = q[:, solver.hinge_qpos]
-    assert np.all(qh >= solver.hinge_lo - 1e-9) and np.all(qh <= solver.hinge_hi + 1e-9)          # hard joint ranges
+    assert np.all(qh >= solver.hinge_lo - 1e-9) and np.all(qh <= solver.hinge_hi + 1e-9)
 
 
 def test_a_frame_starts_from_the_last_pose_or_the_prediction_of_lower_merit(sit):
-    """Frame t starts from q_{t-1} or the constant-velocity prediction (hinges clipped to their ranges, lifted clear of
-    the floor), whichever has the lower merit, q_{t-1} on a tie; both occur on the sitting clip. Frame 1 starts from
-    q_0."""
     solver, q, _ = sit
     m = solver.model
     assert np.array_equal(warm.FrameProblem(solver, 1, True, (1, q[0], None)).start(), q[0])
@@ -57,9 +53,6 @@ CROUCH = "crouch"
 
 @pytest.mark.parametrize("clip", [STAND_UP, CROUCH])
 def test_frame0_keeps_the_solve_of_least_pick_merit(clip):
-    """Frame 0 is solved from the fitted bind pose by two paths: without the collision term and then with it, and with
-    it. On both clips the pick of the two has hinges at a range limit, so both paths run again from it with those
-    hinges at mid-range. The result is the solve of least pick merit among the four, the first on a tie."""
     solver = Solver(conftest.clip_problem(clip), SqpConfig())
     fp, hq = warm.FrameProblem(solver, 0, True), solver.hinge_qpos
 
@@ -76,8 +69,6 @@ def test_frame0_keeps_the_solve_of_least_pick_merit(clip):
 
 
 def test_sequential_warm_start_wrists_follow_the_source_speed(sit):
-    """No one-frame snap of a hand: per interval each wrist moves at most twice as fast as its source wrist slots
-    plus 1 m/s, and never faster than twice the top source wrist speed."""
     solver, q, _ = sit
     m, d = solver.model, solver.data
     names = np.array(solver.body_names)
@@ -93,12 +84,10 @@ def test_sequential_warm_start_wrists_follow_the_source_speed(sit):
         assert np.all(v <= 2.0 * v_src + 1.0), (side, int(np.argmax(v - 2.0 * v_src)))
 
 
-FAR = np.array([[-np.inf, -np.inf, -np.inf, np.inf, np.inf, -100.0]])   # a floor 100 m below
+FAR = np.array([[-np.inf, -np.inf, -np.inf, np.inf, np.inf, -100.0]])
 
 
 def posed_solver(poses: np.ndarray, ground: np.ndarray = FAR) -> Solver:
-    """Solver of the clip whose slot targets and normals are those of the default robot at ``poses`` (T, nq), at
-    30 fps on ``ground`` (by default FAR: no ground row and no contact row)."""
     robot = conftest.robot()
     m = kin.load_model(robot.model_path)
     d = mujoco.MjData(m)
@@ -116,14 +105,11 @@ def posed_solver(poses: np.ndarray, ground: np.ndarray = FAR) -> Solver:
 
 @pytest.fixture(scope="module")
 def far():
-    """An 8-frame clip of the bind pose with the middle hinge of one chain turning from 0.2 rad past the singular end
-    of its locked interval (the far branch) to 0.2 rad inside it -> (solver, poses, locked solver, hinge index, the
-    pass in time order, the locked pass)."""
     q = conftest.robot().bind_qpos.copy()
     solver = posed_solver(q[None])
     locked = warm.lock_chains(solver, warm.locked_intervals(solver))
     q[solver.hinge_qpos] = np.clip(q[solver.hinge_qpos], solver.hinge_lo, solver.hinge_hi)
-    room = solver.hinge_hi - locked.hinge_hi   # range past the upper end of each locked interval, rad
+    room = solver.hinge_hi - locked.hinge_hi
     i = int(np.argmax(room))
     assert room[i] > 0.5
     poses = np.tile(q, (8, 1))
@@ -136,8 +122,6 @@ def far():
 
 @pytest.fixture(scope="module")
 def back(far):
-    """The clip of ``far`` in reverse, which ends on the far branch -> (solver, the pass in time order, the reverse
-    pass, the locked pass, the number of frames the locked pass takes from the pass in time order)."""
     solver = posed_solver(far[1][::-1])
     intervals = warm.locked_intervals(solver)
     free, rev = warm.sequential_pass(solver, 1), warm.sequential_pass(solver, -1)
@@ -147,7 +131,6 @@ def back(far):
 
 @pytest.fixture(scope="module")
 def stepping(tmp_path_factory):
-    """The fixture clip, whose feet step -> (solver, its pass in time order)."""
     solver = Solver(conftest.fixture_problem(tmp_path_factory.mktemp("clip"), conftest.robot()), SqpConfig())
     return solver, warm.sequential_pass(solver, 1)[0]
 
@@ -159,8 +142,6 @@ def _hard_constraints_hold(solver, q):
 
 
 def test_the_locked_pass_stays_on_the_bind_pose_branch(far):
-    """The pass in time order starts on the far branch of the chain. The locked pass holds every hinge inside its
-    locked interval at every frame."""
     solver, _, locked, i, q_free, q_locked = far
     hq = solver.hinge_qpos
     assert q_free[0, hq[i]] > locked.hinge_hi[i] + 0.1
@@ -169,10 +150,6 @@ def test_the_locked_pass_stays_on_the_bind_pose_branch(far):
 
 
 def test_a_chain_started_on_the_far_branch_ends_on_the_bind_pose_branch(far, model):
-    """A 4-frame clip holds a pose of the left arm on the bind pose's branch of the shoulder, 0.15 rad from the
-    singular roll angle. The pass in time order starts past that angle, on the far branch, and stays over 5 mm (slot
-    rms) off the source. The warm start takes the locked pass: it ends inside the locked interval within 1 mm of the
-    source."""
     hinge = {model.joint(j).name: k for k, j in enumerate(kin.hinges(model)[0])}
     arm = [hinge[f"left_{n}_joint"] for n in ("shoulder_pitch", "shoulder_roll", "shoulder_yaw", "elbow")]
     roll = arm[1]
@@ -182,7 +159,7 @@ def test_a_chain_started_on_the_far_branch_ends_on_the_bind_pose_branch(far, mod
     q[hq[arm]] = q[hq[arm[0]]] - 2.0, locked.hinge_hi[roll] - 0.15, 1.4, 1.0
     solver = posed_solver(np.tile(q, (4, 1)))
 
-    def slot_rms(qt):   # m, at the last frame
+    def slot_rms(qt):
         return np.sqrt(2.0 * solver.frame(3, qt, False).point / float(solver.w_slot.sum()))
 
     q_free = warm.sequential_pass(solver, 1)[0]
@@ -190,12 +167,10 @@ def test_a_chain_started_on_the_far_branch_ends_on_the_bind_pose_branch(far, mod
     q_warm, info = warm.sequential_warm_start(solver)
     assert locked.hinge_lo[roll] <= q_warm[-1, hq[roll]] <= locked.hinge_hi[roll] and slot_rms(q_warm[-1]) < 0.001
     assert info["n_pick"] == [0, 0, 4] and _hard_constraints_hold(solver, q_warm)
-    assert warm.sequential_warm_start(posed_solver(q[None]))[1]["n_pick"] == [0, 0, 1]   # no reverse pass
+    assert warm.sequential_warm_start(posed_solver(q[None]))[1]["n_pick"] == [0, 0, 1]
 
 
 def test_the_locked_pass_takes_the_frames_before_the_far_branch(far, back):
-    """On the clip in reverse the pass in time order holds the locked intervals on its first frames. The locked pass
-    takes exactly those frames from it and stays inside the locked intervals after them."""
     _, poses, locked, i, _, _ = far
     solver, (q_free, *_), _, (q_locked, *_), n = back
     assert 0 < n < len(poses) and warm.shared_frames(locked, warm.locked_intervals(solver), poses) == 0
@@ -206,8 +181,6 @@ def test_the_locked_pass_takes_the_frames_before_the_far_branch(far, back):
 
 
 class _Spy:
-    """An engine that keeps what each ``sequential`` call returns."""
-
     def __init__(self, engine):
         self.engine, self.calls = engine, []
 
@@ -220,10 +193,6 @@ class _Spy:
 
 
 def test_the_warm_start_blends_the_pick_among_its_passes(far, back, monkeypatch):
-    """The warm start equals, to the bit, the blend of the pick among the pass in time order, the reverse pass and the
-    locked pass solved after the shared frames, each solved alone: the locked pass, which follows the pass in time
-    order, takes its first n frames. A clip that ends before the far branch has no locked pass: it takes every
-    frame."""
     solver, *passes, n = back
     cand = np.stack([p[0] for p in passes])
     pick = warm.pick_passes(solver, cand)
@@ -246,8 +215,6 @@ def test_the_reverse_pass_is_the_pass_in_time_order_of_the_clip_in_reverse(far, 
 
 
 def test_the_bind_pose_is_fitted_to_the_targets_of_its_frame(far):
-    """The fitted bind pose holds the joint ranges. On a clip whose second frame is its first moved 1 m along x, so is
-    the fitted bind pose."""
     poses = np.tile(far[1][0], (2, 1))
     poses[1, 0] += 1.0
     solver = posed_solver(poses)
@@ -258,22 +225,12 @@ def test_the_bind_pose_is_fitted_to_the_targets_of_its_frame(far):
 
 @pytest.mark.parametrize("step, both", [(1, False), (-1, False), (1, True)])
 def test_a_solved_frame_is_stationary_in_the_merit_with_contact_rows(stepping, step, both):
-    """The gradient of the frame problem is internal to the C++ engine, so this checks it through ``solve``: the pose
-    the solves end at is a stationary point of ``merit``. With one neighbour, in both pass directions, and with two
-    fixed frames on each side. Every fixed frame is the pose of the pass moved by one random step of 0.02 per dof,
-    the same for all (the contact rows of both sides then agree), which sets the proximal term, the second differences
-    and the contact rows against tracking. From the pose of the pass moved by another such step and restored clear of
-    the ground, no solve raises the cost or leaves the hard constraints, the first lowers the cost and the second moves
-    the pose by less than STEP_TOL. After twelve solves no hinge is within 1 mrad of a range or velocity bound, and the
-    central differences of the cost (with the proximal term) vanish along every direction that keeps the ground
-    distance of each floor sample and hull pair within 1 mm of ground_margin: to 1e-3 of the gradient of the terms of
-    the fixed frames, of which the contact rows of each side hold over 5e-2 and the proximal term over 2e-3."""
     solver, q = stepping
     m, hq = solver.model, solver.hinge_qpos
     t = next(t for t in range(3, solver.T - 3) if len(solver.con_w[t - 1]) and len(solver.con_w[t]))
     rng = np.random.default_rng(0)
 
-    def moved(k, dq):   # the pose of the pass at frame k moved by dq, inside the joint and tendon ranges
+    def moved(k, dq):
         x = kin.integrate(m, q[k][None], dq[None])[0]
         x[hq] = solver.clip_hinges(x[hq])
         return x
@@ -296,36 +253,33 @@ def test_a_solved_frame_is_stationary_in_the_merit_with_contact_rows(stepping, s
     assert (xh - solver.hinge_lo).min() > 1e-3 and (solver.hinge_hi - xh).min() > 1e-3
     assert all((solver.vmax_frame - np.abs(xh - q1[hq])).min() > 1e-3 for _, q1, _ in sides)
 
-    def ground(y):   # ground distances of the floor samples and the hull pairs
+    def ground(y):
         fr = solver.frame(t, y, False)
         return np.concatenate([fr.gp.h, fr.hull_d])
 
     on = ground(x) < solver.cfg.ground_margin + 1e-3
-    free = np.eye(solver.nv)   # orthonormal directions that keep the ground distances ``on``
+    free = np.eye(solver.nv)
     if on.any():
         _, S, Vt = np.linalg.svd(conftest.central_difference(m, x, lambda y: ground(y)[on]))
         free = Vt[int((S > 1e-6 * S[0]).sum()):].T
 
-    def gradient(problem, prox=True):   # central differences of its cost at x along ``free``
+    def gradient(problem, prox=True):
         return conftest.central_difference(m, x, lambda y: problem.merit(y, prox)[0]) @ free
 
     g, g_track = gradient(fp), gradient(warm.FrameProblem(solver, t, False))
-    scale = np.linalg.norm(g - g_track)   # of the terms of the fixed frames
+    scale = np.linalg.norm(g - g_track)
     assert np.linalg.norm(g) <= 1e-3 * scale
-    assert np.linalg.norm(g - gradient(fp, False)) > 2e-3 * scale   # the proximal term
-    for s, q1, _ in sides:   # the contact rows of the interval between s and t
+    assert np.linalg.norm(g - gradient(fp, False)) > 2e-3 * scale
+    for s, q1, _ in sides:
         g_con = gradient(warm.FrameProblem(solver, t, False, (s, q1, None)), False) - g_track
         assert np.linalg.norm(g_con) > 5e-2 * scale
 
 
 def test_the_contact_cost_of_an_interval_is_the_same_from_both_sides(stepping):
-    """The interval t -> t+1 adds the same cost over the proximal term to frame t+1 of the pass in time order and to
-    frame t of the reverse pass. A frame problem outside a pass has no proximal term, also with one neighbour (the
-    re-solve of frame 0 in repair_ground)."""
     solver, q = stepping
     t = next(t for t in range(3, solver.T - 3) if len(solver.con_w[t]) not in (0, len(solver.con_w[t - 1])))
 
-    def added(k, s, step):   # cost that the neighbour s adds to frame k in a pass
+    def added(k, s, step):
         alone = warm.FrameProblem(solver, k, False).merit(q[k])[0]
         return warm.FrameProblem(solver, k, False, (step, q[s], None), w_vel=warm.WARM_VEL).merit(q[k])[0] - alone
 
@@ -337,11 +291,6 @@ def test_the_contact_cost_of_an_interval_is_the_same_from_both_sides(stepping):
 
 
 def test_pick_passes_has_the_least_trajectory_objective(tmp_path):
-    """On frames 16 to 23 of the fixture clip, two passes: the pass in time order with its hinges moved by two random
-    draws of 0.01 rad, the second one also 3 mm lower from frame 4 on, into the ground. Of the 2^8 trajectories that
-    take each frame from one pass, the pick has the least objective of the trajectory problem plus HARD_W times the
-    violation of the ground, joint and tendon ranges of every frame with a violation over HARD_TOL. It takes frames
-    from both passes, and the first pass from frame 4 on."""
     problem = conftest.fixture_problem(tmp_path, conftest.robot())
     solver = Solver(replace(problem, targets=problem.targets[16:24], normal_targets=problem.normal_targets[16:24]),
                     SqpConfig())
@@ -354,7 +303,7 @@ def test_pick_passes_has_the_least_trajectory_objective(tmp_path):
     cand[1][4:, 2] -= 0.003
     assert all(warm.FrameProblem(solver, t, True).merit(cand[1, t])[1] > 0 for t in range(4, T))
 
-    def hard(t, qt):   # the violation of frame t, counted over HARD_TOL
+    def hard(t, qt):
         _, h, h_max, *_ = warm.FrameProblem(solver, t, True).merit(qt)
         return h * (h_max > warm.HARD_TOL)
 
@@ -364,7 +313,7 @@ def test_pick_passes_has_the_least_trajectory_objective(tmp_path):
         terms = solver.evaluate(cand[path, np.arange(T)], coll_cutoff=solver.cfg.coll_margin)
         return terms.merit(solver.cfg) + pen[path, np.arange(T)].sum()
 
-    assert any(len(w) for w in solver.con_w)   # the clip has contact rows
+    assert any(len(w) for w in solver.con_w)
     pick = warm.pick_passes(solver, cand)
     least = min(objective(np.array(path)) for path in itertools.product((0, 1), repeat=T))
     assert np.isclose(objective(pick), least, rtol=1e-9, atol=0.0)
@@ -372,28 +321,17 @@ def test_pick_passes_has_the_least_trajectory_objective(tmp_path):
 
 
 def test_a_switch_over_the_velocity_bound_takes_the_fewest_frames(far):
-    """Two constant passes up to 2.5 velocity bounds apart per hinge and a pick that switches at frame 2: the blend
-    equals the first pass before the switch, holds every hinge velocity bound and range, and reaches the second pass
-    in the fewest frames the bounds allow."""
     solver, poses = far[:2]
     hq, T = solver.hinge_qpos, len(poses)
     a, b = poses[0], poses[0].copy()
     b[hq] = np.clip(a[hq] + 2.5 * solver.vmax_frame, solver.hinge_lo, solver.hinge_hi)
     q = warm.blend(solver, np.stack([np.tile(a, (T, 1)), np.tile(b, (T, 1))]), (np.arange(T) >= 2).astype(int))
-    n = int(np.ceil(((b - a)[hq] / solver.vmax_frame).max()))   # frames of the switch
+    n = int(np.ceil(((b - a)[hq] / solver.vmax_frame).max()))
     assert n == 3 and _hard_constraints_hold(solver, q) and np.allclose(q[:2], a, rtol=0.0, atol=1e-12)
     assert not np.allclose(q[n, hq], b[hq]) and np.allclose(q[n + 1:, hq], b[hq], rtol=0.0, atol=1e-12)
 
 
 def test_a_frame_beside_the_side_of_a_box_keeps_out_of_it(model):
-    """Five frames of the bind pose (arms out to the sides) beside a box whose side lies 3 cm inside the reach of the
-    right hand; the right elbow bent 0.8 rad keeps the hand out of the box. Frame 2 solved from the bent arm: its first
-    QP has no ground row (every sample and collider lies over GROUND_NEAR from the box) and steps toward the straight
-    arm of the targets, which is 3 cm in the box. The first step solves two QPs (the engine counts them; the QPs
-    themselves are internal to it): a trial of the first crosses the side, and the rows of the crossed pairs join that
-    QP, solved again in the same step; the step and the solve end clear of the box. The blend of a switch to the
-    straight arm at frame 2 puts the hand 2 cm into the side; ``repair_ground`` re-solves frame 2 alone: the elbow
-    bends the hand out, the root moves < 1 mm."""
     q = conftest.robot().bind_qpos.copy()
     solver = posed_solver(q[None])
     hq, fs = solver.hinge_qpos, solver.floor_samples
@@ -405,17 +343,15 @@ def test_a_frame_beside_the_side_of_a_box_keeps_out_of_it(model):
     bent = q.copy()
     bent[hq[elbow]] -= 0.8
     fp, fr = warm.FrameProblem(solver, 2, True), solver.frame(2, bent, False)
-    # no pair of the bent arm gets a ground row (each is GROUND_NEAR or more past ground_margin); the straight arm is
-    # in the box
     assert min(fr.gp.d.min(initial=np.inf), fr.hull_d.min(initial=np.inf)) >= solver.cfg.ground_margin + GROUND_NEAR
     assert fp.merit(bent)[2] == 0.0 and fp.merit(q)[2] > 0.03
-    solver.engine.qp_counts()   # (frame QPs solved, failed, their iterations) since the last call
+    solver.engine.qp_counts()
     _, steps, hard_max, _ = fp.solve(bent, 1)
     assert steps == 1 and solver.engine.qp_counts()[:2] == (2, 0) and hard_max <= warm.HARD_TOL
     assert fp.solve(bent, warm.WARM_ITER_FIRST)[2] <= warm.HARD_TOL
     q_blend = warm.blend(solver, np.stack([np.tile(bent, (5, 1)), np.tile(q, (5, 1))]),
                          (np.arange(5) == 2).astype(int))
-    depth = [warm.FrameProblem(solver, t, True).merit(q_blend[t])[4] for t in range(5)]   # ground violation
+    depth = [warm.FrameProblem(solver, t, True).merit(q_blend[t])[4] for t in range(5)]
     assert depth[2] > 0.01 and max(depth[:2] + depth[3:]) == 0.0
     q_fix, n, left = warm.repair_ground(solver, q_blend)
     assert (n, left) == (1, 0) and np.array_equal(np.delete(q_fix, 2, 0), np.delete(q_blend, 2, 0))
@@ -426,8 +362,6 @@ def test_a_frame_beside_the_side_of_a_box_keeps_out_of_it(model):
 
 
 def test_a_model_without_a_chain_has_no_locked_pass(far, monkeypatch):
-    """Without a chain of three hinges a one-frame clip equals the pass in time order, and a longer clip picks among
-    that pass and the reverse pass and holds the hard constraints."""
     monkeypatch.setattr(warm, "hinge_chains", lambda model: [])
     solver, poses = far[:2]
     q, info = warm.sequential_warm_start(solver)
@@ -439,7 +373,6 @@ def test_a_model_without_a_chain_has_no_locked_pass(far, monkeypatch):
 
 
 def test_singular_angles_of_orthogonal_and_parallel_axes():
-    """Axes x, y, z: y turns z onto +x at 90 deg and onto -x at -90 deg. A third axis along the second never turns."""
     x, y, z = np.eye(3)
     assert np.allclose(warm.singular_angles(x, y, z), [np.pi / 2, -np.pi / 2])
     assert warm.singular_angles(x, y, y) == []
@@ -451,8 +384,6 @@ def test_singular_angles_of_orthogonal_and_parallel_axes():
     ("a3_ultra_t3d0", [(-95, 5), (-90, 90), (-90, 90), (-90, 90), (-90, 90), (-90, 90), (-90, 90), (-75, 30),
                        (-30, 75), (-5, 95)])])
 def test_locked_intervals_hold_the_bind_pose(tmp_path, name, locked):
-    """Locked intervals (deg) of the ten two-branch chains of each robot, from its MJCF axes and ranges; each holds the
-    bind pose."""
     solver = Solver(conftest.fixture_problem(tmp_path, load_robot(name)), SqpConfig())
     intervals = warm.locked_intervals(solver)
     assert sorted(tuple(np.degrees(x).round().astype(int).tolist()) for _, *x in intervals) == locked

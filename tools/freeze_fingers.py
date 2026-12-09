@@ -37,7 +37,6 @@ def vec(el: ET.Element, key: str, default: str) -> np.ndarray:
 
 
 def hull_bodies(root: ET.Element) -> dict[str, ET.Element]:
-    """{hull name: body element} of the bodies that carry a geom of a hull mesh (HULLS)."""
     out = {}
     for b in root.iter("body"):
         for g in b.findall("geom"):

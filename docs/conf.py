@@ -1,13 +1,9 @@
-"""Sphinx configuration: the Markdown pages of docs/ (MyST) and the API reference (autodoc).
-
-    sphinx-build -W docs _html
-"""
 import re
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "src"))   # autodoc imports roto from the checkout
+sys.path.insert(0, str(ROOT / "src"))
 
 project = "roto"
 author = "the roto authors"
@@ -21,10 +17,10 @@ extensions = [
     "sphinx_copybutton",
 ]
 source_suffix = {".rst": "restructuredtext", ".md": "markdown"}
-root_doc = "contents"   # the page tree; index.md is the start page, also rendered by GitHub
+root_doc = "contents"
 exclude_patterns = ["_build"]
 
-myst_heading_anchors = 3   # GitHub-style heading anchors, which the page links use (#tests)
+myst_heading_anchors = 3
 
 autodoc_typehints = "both"
 autodoc_member_order = "bysource"
@@ -38,8 +34,6 @@ copybutton_exclude = ".linenos, .gp, .go"
 
 
 def outside_links(app, docname: str, source: list[str]) -> None:
-    """Render a link to a repository file outside docs/ (``[text](../path)``) as the literal ``path``: the HTML has no
-    page for that file. On GitHub the link opens the file."""
     source[0] = re.sub(r"\[[^\]]+\]\(\.\./([^)]+)\)", r"`\1`", source[0])
 
 

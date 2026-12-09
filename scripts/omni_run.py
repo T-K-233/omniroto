@@ -1,11 +1,3 @@
-"""Solve one clip under one variant of the object and interaction-mesh terms and measure it.
-
-    python scripts/omni_run.py body19 INPUT.npz OUT_DIR --variant both --start 10 --end 22 --meshes meshes.json:hiphi
-    python scripts/omni_run.py soma CLIP.bvh OUT_DIR --variant mesh_hard
-
-Writes OUT_DIR/<variant>/<stem>.npz (the output of ``roto.solve_clip``) and <stem>.json: the summary record with the
-object measures of ``object_measures``. VARIANTS lists the settings of each variant on top of the defaults.
-"""
 import argparse
 import json
 import time
@@ -25,38 +17,22 @@ from roto.retarget.contacts import COUNT_FADE, fade
 OFF = dict(w_obj_contact=0.0, w_obj_gap=0.0)
 W_MESH = 100.0
 VARIANTS = {
-    "base": dict(objects=False),                                   # roto 0.1.0: the objects are not in the problem
-    "coll": dict(**OFF),                                           # objects as colliders only
-    "contact": dict(),                                             # (a) the object contact rule
-    "mesh": dict(**OFF, w_mesh=W_MESH),                            # (b) the interaction mesh
-    "both": dict(w_mesh=W_MESH),                                   # (a) + (b)
-    "combined": dict(w_mesh=W_MESH, w_ground_gap=100.0),           # (a) + (b) + ground rows along the normal
+    "base": dict(objects=False),
+    "coll": dict(**OFF),
+    "contact": dict(),
+    "mesh": dict(**OFF, w_mesh=W_MESH),
+    "both": dict(w_mesh=W_MESH),
+    "combined": dict(w_mesh=W_MESH, w_ground_gap=100.0),
     "combined_hard": dict(w_mesh=W_MESH, w_ground_gap=100.0, stance="hard"),
     "base_hard": dict(objects=False, stance="hard"),
-    "omni": dict(**OFF, w_mesh=W_MESH, w_point=0.02, w_normal=0.01, stance="hard"),   # the mesh leads, feet pinned
+    "omni": dict(**OFF, w_mesh=W_MESH, w_point=0.02, w_normal=0.01, stance="hard"),
 }
-KEPT_GAP = 0.01    # m, a source contact frame is kept when the robot collider is within this of the object
-PEN_DEPTH = 0.005  # m, a penetration deeper than this counts in obj_pen_frac
-QUERY = 0.5        # m, cutoff of the measured collider distances
+KEPT_GAP = 0.01
+PEN_DEPTH = 0.005
+QUERY = 0.5
 
 
 def object_measures(q: np.ndarray, clip, robot, cfg) -> dict:
-    """Measures of the solution ``q`` against the scene objects of ``clip``, whatever the solve knew of them.
-
-    Per pair of a robot body with slots and colliders and an object: h the least source distance of the body's slots
-    to the object, d the distance of the body's collider to it. Source contact frames have h <= obj_contact_full.
-    - obj_gap_mm_med, obj_gap_mm_p95: d over the source contact frames of every pair; obj_contact_frames: their count.
-    - obj_kept: share of them with d <= KEPT_GAP.
-    - end_gap_mm_med, end_gap_mm_p95, end_kept, end_contact_frames: the same over the pairs of the hands and feet
-      (the bodies without a child body).
-    - obj_gap_err_mm_med: |d - h| over the frames with h <= obj_contact_zero: how far the robot's distance to the
-      object is from the source's.
-    - obj_pen_max_mm: deepest collider penetration over every frame and pair; obj_pen_frac: share of frames with a
-      pair deeper than PEN_DEPTH.
-    - obj_slip_cms_med, obj_slip_cms_p95: per slot-step in source contact (fade >= COUNT_FADE at t and t+1), the
-      speed of the robot slot relative to the object less that of its source slot, cm/s; obj_slip_steps: their count.
-    - obj_hand_err_mm: mean distance of the robot slots of the contact bodies to their source slots over the source
-      contact frames."""
     robot = clip_robot(clip, robot)
     model, _, obj_body, obj_geom = objects.model_with_scene(robot.model_path, FLOOR, clip.objects)
     data = mujoco.MjData(model)
@@ -95,7 +71,7 @@ def object_measures(q: np.ndarray, clip, robot, cfg) -> dict:
         return float(f(x, *a)) if np.size(x) else float("nan")
 
     names = [f"{model.body(int(b)).name}:{clip.objects[i].name}" for (b, i), on in zip(pairs, touch.any(axis=0)) if on]
-    ends = np.setdiff1d(np.arange(1, model.nbody), model.body_parentid)   # hands and feet: bodies without a child
+    ends = np.setdiff1d(np.arange(1, model.nbody), model.body_parentid)
     end = np.array([b in ends for b, _ in pairs])
     end_gap = d[:, end][touch[:, end]] * 1000
     return dict(obj_gap_mm_med=stat(np.median, gap), obj_gap_mm_p95=stat(np.percentile, gap, 95),
@@ -110,7 +86,6 @@ def object_measures(q: np.ndarray, clip, robot, cfg) -> dict:
 
 
 def tracking(q: np.ndarray, clip, robot) -> dict:
-    """track_mm_mean, track_mm_p95: distance of every tracked robot slot to its source slot over the clip."""
     robot = clip_robot(clip, robot)
     model = kin.load_model(robot.model_path)
     data = mujoco.MjData(model)
@@ -168,7 +143,7 @@ def main() -> None:
     rec.update(variant=args.name or args.variant, robot=args.robot, cost=final, **tracking(q, full, robot))
     if full.objects:
         rec.update(object_measures(q, full, robot, cfg))
-        if not clip.objects:   # the solve had no objects: store them for the viewer
+        if not clip.objects:
             with np.load(out / f"{full.name}.npz") as z:
                 arrays = {k: z[k] for k in z.files}
             np.savez_compressed(out / f"{full.name}.npz", **arrays, **full.arrays({}))
