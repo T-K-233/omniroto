@@ -3,9 +3,9 @@ import pytest
 from scipy.spatial.transform import Rotation
 
 from roto import ground
-from roto.retarget import SqpConfig, mesh, objects
+from roto.omni import OmniConfig, mesh, objects
 
-CFG = SqpConfig()
+CFG = OmniConfig()
 BOX = np.array([[x, y, z] for x in (-0.2, 0.2) for y in (-0.1, 0.1) for z in (-0.05, 0.05)])
 
 
@@ -56,7 +56,7 @@ def test_object_contact_rows_vanish_on_the_source_and_pin_a_held_object():
     body = np.array([3, 3, 4, 4])
     src = objects.SourceDistances(tg, (o,), np.inf)
     assert np.allclose(src.h[0][:, :3], [0.01, 0.01, 0.01]) and np.allclose(src.h[0][:, 3], 0.45)
-    rows = objects.contact_rows(src, (o,), body, 30.0, SqpConfig(obj_jerk=0.0))
+    rows = objects.contact_rows(src, (o,), body, 30.0, OmniConfig(obj_jerk=0.0))
     for t in range(T - 1):
         assert rows.slots[t].tolist() == [0, 1, 2]
         assert rows.planted[t].tolist() == [True, True, False]
@@ -86,7 +86,7 @@ def test_gap_rows_snap_the_end_bodies_and_share_the_weight():
     assert np.allclose(target[:2], [floor, floor + 0.02])
     assert np.allclose(target[2:], 0.02)
     assert np.allclose(w[:2], 0.5 * CFG.w_obj_gap) and np.isclose(w[2:].sum(), CFG.w_obj_gap)
-    (_, _, _, plain), = objects.gap_rows(src, body, np.array([5]), SqpConfig(obj_snap=False))[0]
+    (_, _, _, plain), = objects.gap_rows(src, body, np.array([5]), OmniConfig(obj_snap=False))[0]
     assert np.allclose(plain[:2], [0.01, 0.03])
 
 
@@ -103,20 +103,21 @@ def test_interaction_mesh_energy_is_zero_on_the_source_and_sees_the_object():
     rng = np.random.default_rng(3)
     tg = np.tile(rng.uniform(-0.3, 0.3, size=(40, 3)) + [0, 0, 1.0], (T, 1, 1))
     o = _box(T, np.tile([0.5, 0.0, 1.0], (T, 1)))
-    cfg = SqpConfig(mesh_slots=16, mesh_obj_samples=20)
+    cfg = OmniConfig(mesh_slots=16, mesh_obj_samples=20)
     im = mesh.InteractionMesh(tg, (o,), ground.FLOOR, cfg)
     assert len(im.sel) == 16 and all(L.shape[1] == 16 for L in im.L) and all(n > 20 for n in im.n_fixed)
     assert im.energy(0, np.zeros((16, 3)))[0] == 0.0
     shift = np.tile([0.05, 0.0, 0.0], (16, 1))
     assert im.energy(0, shift)[0] > 1e-5
-    free = mesh.InteractionMesh(tg, (), ground.FLOOR, SqpConfig(mesh_slots=16, mesh_ground=False))
+    free = mesh.InteractionMesh(tg, (), ground.FLOOR, OmniConfig(mesh_slots=16, mesh_ground=False))
     assert free.energy(0, shift)[0] < 1e-20 and free.n_fixed[0] == 0
 
 
-def test_stance_value_is_checked():
-    from roto.retarget import contacts
-    with pytest.raises(ValueError):
-        contacts.contact_rows(np.zeros((3, 2, 3)), ground.FLOOR, np.array([1, 1]), 30.0, SqpConfig(stance="rigid"))
+def test_stance_and_object_margin_are_checked():
+    with pytest.raises(ValueError, match="stance"):
+        OmniConfig(stance="rigid")
+    with pytest.raises(ValueError, match="obj_margin"):
+        OmniConfig(obj_margin=0.02)
 
 
 def test_a_jump_of_the_object_pose_lowers_the_row_weights():
@@ -130,13 +131,13 @@ def test_a_jump_of_the_object_pose_lowers_the_row_weights():
     o = _box(T, jump)
     g = objects.steadiness(objects.SourceDistances(tg, (o,), np.inf), (o,), 30.0, CFG)[0][:, 0]
     assert g[3:9].max() < 0.05 and np.allclose(g[:2], 1.0) and np.allclose(g[-1:], 1.0)
-    assert np.allclose(objects.steadiness(src, (o,), 30.0, SqpConfig(obj_jerk=0.0))[0], 1.0)
+    assert np.allclose(objects.steadiness(src, (o,), 30.0, OmniConfig(obj_jerk=0.0))[0], 1.0)
 
 
 def test_ground_gap_rows_hold_a_stance_foot_down(tmp_path):
     import conftest
-    from roto.retarget import solve
+    from roto import omni
     prob = conftest.fixture_problem(tmp_path, conftest.robot())
-    q, info = solve(prob, SqpConfig(max_iter=2, w_ground_gap=100.0))
+    q, info = omni.solve(prob, OmniConfig(max_iter=2, w_mesh=0.0))
     assert info["n_gap_rows"] > 0 and np.isfinite(q).all() and info["final"]["gap"] >= 0.0
-    assert solve(prob, SqpConfig(max_iter=2))[1]["n_gap_rows"] == 0
+    assert omni.solve(prob, OmniConfig(max_iter=2, w_mesh=0.0, w_ground_gap=0.0))[1]["n_gap_rows"] == 0

@@ -72,7 +72,7 @@ def allot(frames: list[int], workers: int) -> list[int]:
 
 def preload(robot: str, rig: str | None = None) -> None:
     from . import collision, kin
-    from .retarget import clip, contacts, mesh, objects, qa, solver, warm  # noqa: F401
+    from .retarget import clip, contacts, qa, solver, warm  # noqa: F401
     model = kin.load_model(load_robot(robot).model_path)
     collision.tree_pairs(model)
     qa.hull_points(model)

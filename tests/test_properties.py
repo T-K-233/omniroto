@@ -3,9 +3,10 @@ import pytest
 from scipy.spatial.transform import Rotation
 
 from roto import ground
-from roto.retarget import SqpConfig, contacts, mesh, objects
+from roto.omni import OmniConfig, mesh, objects
+from roto.retarget import contacts
 
-CFG = SqpConfig()
+CFG = OmniConfig()
 SEEDS = range(8)
 
 
@@ -69,7 +70,7 @@ def test_tangential_rows_vanish_on_any_source_that_rides_or_slides_on_a_moving_o
     local = local[None] + 0.004 * np.arange(T)[:, None, None] * slide
     tg = np.stack([rot[t].apply(local[t]) + pos[t] for t in range(T)])
     body = np.arange(K) % 3
-    rows = objects.contact_rows(objects.SourceDistances(tg, (o,), np.inf), (o,), body, 30.0, SqpConfig(obj_jerk=0.0))
+    rows = objects.contact_rows(objects.SourceDistances(tg, (o,), np.inf), (o,), body, 30.0, OmniConfig(obj_jerk=0.0))
     fields = [getattr(rows, k) for k in contacts.ContactRows._fields[1:]]
     for t in range(T - 1):
         n = len(rows.slots[t])
@@ -93,7 +94,7 @@ def test_gap_rows_bound_the_weight_of_a_body_and_keep_clear_of_the_margin(seed):
     body = rng.integers(0, 5, size=K)
     src = objects.SourceDistances(tg, (o,), np.inf)
     steady = objects.steadiness(src, (o,), 30.0, CFG)
-    for cfg, sigma in ((CFG, 0.0), (CFG, 1.5), (SqpConfig(obj_snap=False), 0.0)):
+    for cfg, sigma in ((CFG, 0.0), (CFG, 1.5), (OmniConfig(obj_snap=False), 0.0)):
         for t, rows in enumerate(objects.gap_rows(src, body, np.array([0, 1]), cfg, steady, sigma)):
             for i, ks, w, target in rows:
                 assert np.all(w > 0.0) and np.all(target >= cfg.obj_margin + objects.SNAP_CLEAR - 1e-15)
@@ -142,7 +143,7 @@ def test_ground_gap_rows_average_source_heights_of_frames_in_contact_only(seed):
     height = np.abs(rng.normal(size=(T, K))) * 0.02
     height[:rng.integers(1, 8), body == 0] = 0.2
     height[rng.integers(10, 15):rng.integers(16, 22), body == 1] = 0.2
-    for cfg in (SqpConfig(w_ground_gap=50.0), SqpConfig(w_ground_gap=50.0, obj_smooth=0.0)):
+    for cfg in (OmniConfig(w_ground_gap=50.0), OmniConfig(w_ground_gap=50.0, obj_smooth=0.0)):
         gap = objects.ground_gap_rows(None, height, body, 30.0, cfg)
         f = contacts.fade(height, cfg.contact_full, cfg.contact_zero)
         for t in range(T):
@@ -151,7 +152,7 @@ def test_ground_gap_rows_average_source_heights_of_frames_in_contact_only(seed):
                 on = (f > 0) & (body == body[ks[0]])
                 assert i == -1 and np.isclose(coef.sum(), 1.0) and np.all(coef > 0) and 0 < w <= cfg.w_ground_gap
                 assert height[on].min() - 1e-12 <= target <= height[on].max() + 1e-12
-    assert objects.ground_gap_rows(None, height, body, 30.0, CFG) is None
+    assert objects.ground_gap_rows(None, height, body, 30.0, OmniConfig(w_ground_gap=0.0)) is None
     cost, lin = objects.gap_cost(gap[T - 1], T - 1, np.zeros((K, 3)), (), ground.FLOOR, CFG.contact_delta)
     assert cost >= 0.0 and all(one and np.allclose(n[:, :2], 0.0) for _, n, _, _, one in lin)
 
@@ -166,8 +167,8 @@ def test_mesh_energy_is_zero_on_the_source_and_blind_to_a_shift_only_without_fix
     assert np.allclose(mesh.farthest_points(tg[0], 0), np.arange(K)) and len(set(mesh.farthest_points(tg[0], 20))) == 20
     o = _hull(rng, T, np.tile([0.6, 0.0, 1.0], (T, 1)))
     shift = np.tile(rng.normal(size=3) * 0.05, (20, 1))
-    free = mesh.InteractionMesh(tg, (), ground.FLOOR, SqpConfig(mesh_slots=20, mesh_ground=False))
-    held = mesh.InteractionMesh(tg, (o,), ground.FLOOR, SqpConfig(mesh_slots=20))
+    free = mesh.InteractionMesh(tg, (), ground.FLOOR, OmniConfig(mesh_slots=20, mesh_ground=False))
+    held = mesh.InteractionMesh(tg, (o,), ground.FLOOR, OmniConfig(mesh_slots=20))
     for t in range(T):
         assert free.energy(t, np.zeros((20, 3)))[0] == 0.0 and held.energy(t, np.zeros((20, 3)))[0] == 0.0
         assert free.energy(t, shift)[0] < 1e-20 < held.energy(t, shift)[0]
@@ -183,7 +184,7 @@ def test_object_rows_on_a_resting_object_are_the_ground_rows_of_its_surface(seed
     o = objects.SceneObject("slab", box, np.zeros((T, 3)), np.tile([1.0, 0, 0, 0], (T, 1)))
     tg = np.concatenate([rng.uniform(-0.5, 0.5, size=(T, K, 2)), rng.uniform(0.0, 0.02, size=(T, K, 1))], axis=2)
     body = np.arange(K) % 2
-    cfg = SqpConfig(obj_contact_full=CFG.contact_full, obj_contact_zero=CFG.contact_zero, obj_jerk=0.0,
+    cfg = OmniConfig(obj_contact_full=CFG.contact_full, obj_contact_zero=CFG.contact_zero, obj_jerk=0.0,
                     w_obj_contact=CFG.w_contact)
     a = objects.contact_rows(objects.SourceDistances(tg, (o,), np.inf), (o,), body, 30.0, cfg)
     b = contacts.contact_rows(tg, ground.FLOOR, body, 30.0, cfg)

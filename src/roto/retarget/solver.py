@@ -6,7 +6,8 @@ import mujoco
 import numpy as np
 
 from .. import _core, collision, kin, ocp, threads
-from . import contacts, mesh, objects, warm
+from ..ground import model_with_boxes
+from . import contacts, warm
 from .config import (
     DELTA_MAX,
     DELTA_MIN,
@@ -27,6 +28,15 @@ COLL_NEAR = 0.05
 CLIP_REACH = 10.0
 RESTORE_ROUNDS = 20
 SHIFT_TOL = 1e-9
+NO_IDS = np.zeros(0, dtype=int)
+
+
+def f64(x, *shape) -> np.ndarray:
+    return np.ascontiguousarray(np.asarray(x, dtype=np.float64).reshape(shape or np.shape(x)))
+
+
+def i64(x) -> np.ndarray:
+    return np.ascontiguousarray(x, dtype=np.int64)
 
 
 @dataclass
@@ -139,9 +149,7 @@ class Solver:
     def __init__(self, problem: Problem, cfg: SqpConfig):
         self.cfg, self.fps, self.T = cfg, problem.fps, problem.targets.shape[0]
         self.ground = problem.ground
-        self.objects = problem.objects
-        self.model, box_geom, obj_body, obj_geom = objects.model_with_scene(problem.model_path, self.ground,
-                                                                           self.objects)
+        self.model, box_geom, self.scene_body, self.scene_geom = self.scene_model(problem)
         self.data = mujoco.MjData(self.model)
         m = self.model
         bad = [m.joint(j).name for j in range(m.njnt)
@@ -157,9 +165,6 @@ class Solver:
             raise ValueError(f"the contact rule needs 0 <= contact_full < contact_zero and contact_delta > 0, not "
                              f"{cfg.contact_full}, {cfg.contact_zero}, {cfg.contact_delta}")
         self.bind_qpos = problem.bind_qpos
-        self.obj_mocap = m.body_mocapid[obj_body]
-        self.obj_pos = np.array([o.pos for o in self.objects]).reshape(len(self.objects), self.T, 3)
-        self.obj_quat = np.array([o.quat for o in self.objects]).reshape(len(self.objects), self.T, 4)
         self.nv = m.nv
         _, self.hinge_dof, self.hinge_qpos = kin.hinges(m)
         lo, hi = kin.joint_limits(m)
@@ -184,14 +189,7 @@ class Solver:
         self.targets, self.normal_targets = problem.targets, problem.normal_targets
         k = self.fps / RATE_FPS
         self.contact = contacts.contact_rows(self.targets, self.ground, self.slot_bid, self.fps, cfg)
-        is_obj = np.isin(np.arange(m.nbody), obj_body)
-        ends = np.setdiff1d(np.arange(1, m.nbody)[~is_obj[1:]], m.body_parentid)
-        rows, gap, self.calm, near = objects.scene_rows(self.targets, self.objects, self.slot_bid, ends, self.fps, cfg)
-        if rows is not None:
-            self.contact = objects.merge_rows(self.contact, rows)
-        self.gap = objects.ground_gap_rows(gap, self.contact.height, self.slot_bid, self.fps, cfg)
-        self.sqrtw_t = None if near is None else self.sqrtw * np.sqrt(1.0 - cfg.point_fade * near[:, self.wmask])
-        self.mesh = mesh.InteractionMesh(self.targets, self.objects, self.ground, cfg) if cfg.w_mesh > 0 else None
+        self.scene_rows()
         self.con_w = [np.repeat(k * w, 2) for w in self.contact.weight]
         self.con_delta = cfg.contact_delta / k
         self.con_full = [np.repeat(s >= contacts.COUNT_FADE, 2) for s in self.contact.fade]
@@ -207,48 +205,43 @@ class Solver:
         if not len(tree):
             raise ValueError(f"{problem.model_path}: no self-collision pair (tools/build_colliders.py writes the "
                              "collision geoms)")
-        bodies = [b for b in range(1, m.nbody) if not is_obj[b] and collision.collision_geoms(m, b)]
+        is_scene = np.isin(np.arange(m.nbody), self.scene_body)
+        bodies = [b for b in range(1, m.nbody) if not is_scene[b] and collision.collision_geoms(m, b)]
         geoms = {b: collision.collision_geoms(m, b) for b in bodies}
         self.margin = collision.rest_clearance(m, collision.CollisionPairs(m, tree), problem.rest_qpos,
                                                cfg.coll_margin)
-        op = [(b, i) for i in range(len(obj_body)) for b in bodies] if cfg.obj_collide else []
-        if cfg.obj_margin > cfg.coll_margin:
-            raise ValueError(f"obj_margin {cfg.obj_margin} m exceeds coll_margin {cfg.coll_margin} m: the "
-                             "line-search distance queries stop at coll_margin")
+        extra = self.scene_pairs(bodies, geoms)
         self.coll = collision.CollisionPairs(
-            m, np.vstack([tree, np.array([[b, obj_body[i]] for b, i in op], dtype=int).reshape(-1, 2)]),
-            [(geoms[a], geoms[b]) for a, b in tree.tolist()] + [(geoms[b], [int(obj_geom[i])]) for b, i in op])
-        self.margin = np.concatenate([self.margin, np.full(len(op), cfg.obj_margin)])
+            m, np.vstack([tree, np.array([[a, b] for a, b, *_ in extra], dtype=int).reshape(-1, 2)]),
+            [(geoms[a], geoms[b]) for a, b in tree.tolist()] + [(ga, gb) for _, _, ga, gb, _ in extra])
+        self.margin = np.concatenate([self.margin, np.array([mg for *_, mg in extra], dtype=float)])
         hp = [(b, j) for j in np.flatnonzero(box_geom >= 0) for b in bodies]
         self.hull = collision.CollisionPairs(m, np.array([[b, m.geom_bodyid[box_geom[j]]] for b, j in hp],
                                                          dtype=int).reshape(-1, 2),
                                              [(collision.collision_geoms(m, b), [int(box_geom[j])]) for b, j in hp])
         self.hull_box = np.array([j for _, j in hp], dtype=int)
         self.robot_geoms = np.flatnonzero((m.geom_bodyid > 0) & ~np.isin(np.arange(m.ngeom), box_geom)
-                                          & ~np.isin(np.arange(m.ngeom), obj_geom))
+                                          & ~np.isin(np.arange(m.ngeom), self.scene_geom))
         self.lam = np.concatenate([np.full(3, cfg.w_root_acc), np.full(3, cfg.w_root_rot),
                                    np.full(m.nv - 6, cfg.w_acc)]) * k ** 4
         self.row_ids = [None] * self.T
         self.engine = _core.Engine(self.engine_settings())
 
+    def scene_model(self, problem: Problem) -> tuple[mujoco.MjModel, np.ndarray, np.ndarray, np.ndarray]:
+        return (*model_with_boxes(problem.model_path, self.ground), NO_IDS, NO_IDS)
+
+    def scene_rows(self) -> None:
+        pass
+
+    def scene_pairs(self, bodies: list[int], geoms: dict) -> list[tuple]:
+        return []
+
+    def scene_settings(self) -> dict:
+        return {}
+
     def engine_settings(self) -> dict:
         fs, c, T, K = self.floor_samples, self.contact, self.T, len(self.slot_bid)
-
-        def f(x, *shape):
-            return np.ascontiguousarray(np.asarray(x, dtype=np.float64).reshape(shape or np.shape(x)))
-
-        def i(x):
-            return np.ascontiguousarray(x, dtype=np.int64)
-
-        gap = []
-        for rows in self.gap or ():
-            n = [len(r[1]) for r in rows]
-            per = [np.concatenate([np.broadcast_to(np.asarray(x, dtype=float), k) for x, k in zip(col, n)] or [[]])
-                   for col in ([r[2] for r in rows], [r[3] for r in rows],
-                               [r[4] if r[0] < 0 else 0.0 for r in rows])]
-            gap.append((i([r[0] for r in rows]), i(np.r_[0, np.cumsum(n)]),
-                        i(np.concatenate([r[1] for r in rows] or [[]])), *(f(x) for x in per)))
-        mesh_L = [] if self.mesh is None else [(i(L.indptr), i(L.indices), f(L.data)) for L in self.mesh.L]
+        f, i = f64, i64
         constants = dict(DELTA_MAX=DELTA_MAX, DELTA_MIN=DELTA_MIN, FTOL=FTOL, HARD_TOL=HARD_TOL, STEP_TOL=warm.STEP_TOL,
                          RAISE_TOL=RAISE_TOL, WARM_VEL=warm.WARM_VEL, HARD_W=warm.HARD_W, ROW_INSET=ocp.ROW_INSET,
                          CLIP_REACH=CLIP_REACH, SHIFT_TOL=SHIFT_TOL, WARM_ITER=warm.WARM_ITER,
@@ -259,23 +252,21 @@ class Solver:
             ten_Ah=f(self.ten_Ah, -1, len(self.hinge_dof)), ten_b=f(self.ten_b), lam=f(self.lam),
             w_coll=float(self.cfg.w_coll), coll_margin=float(self.cfg.coll_margin), distmax=collision.DISTMAX,
             hull_box=i(self.hull_box), robot_geoms=i(self.robot_geoms),
-            w_mesh=0.0 if self.mesh is None else float(self.cfg.w_mesh), mesh=mesh_L,
-            mesh_sel=i([] if self.mesh is None else self.mesh.sel), gap=gap,
-            calm=[(*(f(a) for a in o.hull._faces), f(o.pos, -1, 3), f(o.rot, -1, 9)) for o in self.calm or ()],
             model=self.model._address, T=T, threads=threads(), w_damp=W_DAMP,
             slot_bid=i(self.slot_bid), slot_local=f(self.slot_local), slot_nlocal=f(self.slot_nlocal),
             widx=i(np.flatnonzero(self.wmask)), nidx=i(np.flatnonzero(self.nmask)),
-            sqrtw=f(self.sqrtw if self.sqrtw_t is None else self.sqrtw_t, -1, len(self.sqrtw)),
+            sqrtw=f(self.sqrtw, -1, len(self.sqrtw)),
             sqrtwn=float(self.sqrtwn), targets=f(self.targets, T, 3 * K),
             normal_targets=f(self.normal_targets, T, 3 * K),
             fs_bodies=i(fs._bodies), fs_body_pos=i(fs._body_pos), fs_bid=i(fs.bid), fs_radius=f(fs._radius),
             fs_local=f(fs.local), ground=f(self.ground), ground_margin=float(self.cfg.ground_margin),
             ground_near=GROUND_NEAR, hull=self.hull.flat, coll=self.coll.flat, margin=f(self.margin),
-            coll_near=COLL_NEAR, obj_mocap=i(self.obj_mocap), obj_pos=f(self.obj_pos, -1, 3),
-            obj_quat=f(self.obj_quat, -1, 4), con_slots=[i(x) for x in c.slots],
+            coll_near=COLL_NEAR, con_slots=[i(x) for x in c.slots],
             con_tangent=[f(x, -1, 3) for x in c.tangent], con_tangent_next=[f(x, -1, 3) for x in c.tangent_next],
             con_disp=[f(x, -1) for x in c.disp], con_w=[f(x) for x in self.con_w],
-            con_full=[np.ascontiguousarray(x, dtype=bool) for x in self.con_full], con_delta=float(self.con_delta))
+            con_full=[np.ascontiguousarray(x, dtype=bool) for x in self.con_full], con_delta=float(self.con_delta),
+            w_mesh=0.0, mesh=[], mesh_sel=i(NO_IDS), gap=[], calm=[], obj_mocap=i(NO_IDS), obj_pos=f(np.zeros((0, 3))),
+            obj_quat=f(np.zeros((0, 4)))) | self.scene_settings()
 
     def frame(self, t: int, qt: np.ndarray, with_jac: bool, coll_cutoff: float = collision.DISTMAX) -> FrameLin:
         p_s, r_s, n_s, h, gs, gp, gd, gg, point, normal, mesh_e, gap_e, hull_d, dist, *lin = self.engine.frame(
@@ -441,8 +432,6 @@ class Solver:
             n_contact_rows=2 * sum(len(k) for k in self.contact.slots),
             n_contact_slot_frames=self.n_contact_slot_frames, n_floor_samples=len(self.floor_samples),
             n_collision_pairs=len(self.coll), n_hull_pairs=len(self.hull_box),
-            n_objects=len(self.objects),
-            n_gap_rows=0 if self.gap is None else sum(len(r[1]) for rows in self.gap for r in rows),
             seconds=[round(x, 3) for x in self.engine.seconds()],
             qp_iters_total=int(sum(h["qp_iters"] + h["soc_qp_iters"] for h in history)),
             history=history, config=asdict(cfg),

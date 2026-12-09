@@ -30,6 +30,7 @@ Repository = "https://github.com/qiayuanl/roto"
 
 [project.scripts]
 roto = "roto.cli:main"
+roto-omni = "roto.omni.cli:main"
 
 [dependency-groups]
 dev = ["pytest==9.2.0", "pytest-xdist==3.8.0", "ruff==0.17.6"]

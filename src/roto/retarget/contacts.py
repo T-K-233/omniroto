@@ -50,8 +50,6 @@ def contact_rows(targets: np.ndarray, ground: np.ndarray, slot_body: np.ndarray,
     on = fades > 0.0
     both = on[:-1] & on[1:]
     step = np.diff(targets, axis=0)
-    if cfg.stance not in ("soft", "hard"):
-        raise ValueError(f"stance is {cfg.stance!r}, expected 'soft' or 'hard'")
     rows = ContactRows(height, [], [], [], [], [], [], [])
     for t in range(len(both)):
         ks = np.flatnonzero(both[t])
@@ -71,5 +69,5 @@ def contact_rows(targets: np.ndarray, ground: np.ndarray, slot_body: np.ndarray,
         rows.disp.append(np.einsum("kij,kj->ki", tk, d))
         rows.fade.append(wk)
         rows.planted.append(planted)
-        rows.weight.append(wk * np.where(planted & (cfg.stance == "hard"), cfg.w_stance, cfg.w_contact))
+        rows.weight.append(wk * cfg.w_contact)
     return rows

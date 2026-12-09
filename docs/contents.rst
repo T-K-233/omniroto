@@ -10,6 +10,7 @@ roto documentation
    sources
    robots
    cli
+   omniroto
    output
    formulation
    development

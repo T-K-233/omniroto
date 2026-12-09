@@ -25,7 +25,9 @@ class Clip:
     files: dict[str, Path] = field(default_factory=dict)
     arrays: Callable[[dict], dict] | None = None
     slots: dict | None = None
-    objects: tuple = ()
+
+    def problem(self, robot: Robot) -> Problem:
+        return problem_from_source(self.source, clip_robot(self, robot), self.ground)
 
 
 def clip_robot(clip: Clip, robot: Robot) -> Robot:
@@ -33,7 +35,7 @@ def clip_robot(clip: Clip, robot: Robot) -> Robot:
 
 
 def build_problem(clip: Clip, robot: Robot) -> Problem:
-    return problem_from_source(clip.source, clip_robot(clip, robot), clip.ground, clip.objects)
+    return clip.problem(robot)
 
 
 GIT = None
@@ -75,11 +77,11 @@ def write_npz(out: str | Path, **arrays) -> None:
 
 
 def solve_clip(clip: Clip, robot: Robot, out: str | Path, stem: str | None = None, t0: float | None = None,
-               cfg=None) -> dict:
+               cfg=None, solver: Callable = solve) -> dict:
     t0 = time.perf_counter() if t0 is None else t0
     stem = clip.name if stem is None else stem
     extra = {"versions": versions(robot, clip.files), **clip.info}
-    q, info = solve(build_problem(clip, robot), cfg)
+    q, info = solver(build_problem(clip, robot), cfg)
     info.update(extra)
     model = kin.load_model(robot.model_path)
     rec = dict(stem=stem, status="ok", frames=info["frames"], seconds=round(time.perf_counter() - t0, 2),

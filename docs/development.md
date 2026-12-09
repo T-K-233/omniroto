@@ -2,15 +2,22 @@
 
 ## Layout
 
-The package has three layers above its core; imports point down only. `tests/test_api.py` checks that `import roto`,
-the core and `roto.retarget` load no module above them.
+The package has four layers above its core; imports point down only. `tests/test_api.py` checks that `import roto`,
+the core, `roto.retarget` and `roto.omni` load no module above them.
 
 ```
 roto.cli         the roto command; imports any layer, and only the tests import it
+roto.omni        OmniRoto mode: the scene objects, the interaction mesh, the 19-body reader and roto-omni;
+                 imports roto.datasets, roto.retarget and the core
 roto.datasets    the motion readers; import the core and roto.retarget
-roto.retarget    the retarget formulation; imports the core only
+roto.retarget    the retarget formulation (roto mode); imports the core only
 roto (core)      kin, collision, ground, hull, ocp and the C++ module _core; numpy, scipy and mujoco only
 ```
+
+`roto.omni` extends roto mode by subclassing: `OmniConfig` adds settings to `SqpConfig`, `ObjectProblem` and
+`ObjectClip` add the objects to `Problem` and `Clip`, and `OmniSolver` fills the four scene hooks of `Solver`
+(`scene_model`, `scene_rows`, `scene_pairs`, `scene_settings`). Without objects and with its terms off, it gives
+roto mode's solution to the bit.
 
 The files of the checkout; [Tools](#tools) describes `tools/`, and [Speed](#speed) `scripts/bench.py`:
 
@@ -28,6 +35,9 @@ src/roto/
                   rule), qa.py (the QA record)
   datasets/       soma.py (with the source floor of BONES-SEED), parc.py: one reader per source, each with load_clip;
                   timing.py, the time rule of every source
+  omni/           OmniRoto mode: config.py (OmniConfig), objects.py (SceneObject, the object rows), mesh.py (the
+                  interaction mesh), problem.py (ObjectProblem, ObjectClip), solver.py (OmniSolver), body19.py (the
+                  reader of 19-body clips), measure.py (the object measures), cli.py (roto-omni)
 cpp/              the C++ of roto._core (engine.cpp the solver's engine, qp.hpp the step QP, dense.hpp its dense
                   kernels, hull.hpp the hull distance) and the license texts of the code it builds in
 tools/            the scripts that build the asset files and the fixture clip of the tests

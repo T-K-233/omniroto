@@ -20,7 +20,8 @@ roto run_parc --release RELEASE --out OUT --workers N [--robot ROBOT] [--force] 
 | `parc` | one PARC clip on its block terrain |
 | `run_parc` | every original clip of a PARC release, each with `parc` in its own child process |
 
-[sources.md](sources.md) gives the input files of each command.
+[sources.md](sources.md) gives the input files of each command. The `roto-omni` command of OmniRoto mode solves one
+clip with objects ([omniroto.md](omniroto.md#command-line)).
 
 ## Options
 

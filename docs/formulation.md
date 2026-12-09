@@ -79,10 +79,10 @@ the floor samples keep a signed distance of at least `ground_margin` to it, and 
 
 ## Objects and the interaction mesh
 
-A problem can hold rigid objects (`Problem.objects`, `retarget/objects.py`): each a convex hull with a given pose at
-every frame. The solver does not move an object. A source that scales its motion to the robot scales its objects, their
-trajectories and their timing by the same factor (`datasets/body19.py`). Four terms act on them, all off without
-objects:
+OmniRoto mode (`roto.omni`, [omniroto.md](omniroto.md)) adds the terms of this section to the problem; roto mode has
+none of them. Its problem holds rigid objects (`ObjectProblem.objects`, `omni/objects.py`): each a convex hull with a
+given pose at every frame. The solver does not move an object. A source that scales its motion to the robot scales its
+objects, their trajectories and their timing by the same factor (`omni/body19.py`). Four terms act on them:
 
 - Non-penetration (`obj_collide`): every robot collider keeps `obj_margin` from every object, as an L1 cost at
   `w_coll` on the pairs, with the self-collision pairs. It is a cost with an exact penalty, not a constraint.
@@ -93,7 +93,7 @@ objects:
 - Object contact, normal (`w_obj_gap`): such a slot keeps a target distance to the object, Huber as the contact rows.
   The target is its source distance; with `obj_snap` a hand or foot whose source comes within `obj_contact_full`
   touches the object. Each body weighs at most `w_obj_gap`.
-- Interaction mesh (`w_mesh`, `retarget/mesh.py`): at every frame a Delaunay tetrahedralisation over `mesh_slots`
+- Interaction mesh (`w_mesh`, `omni/mesh.py`): at every frame a Delaunay tetrahedralization over `mesh_slots`
   source slots, `mesh_obj_samples` points of every object and a lattice of floor points (`mesh_ground`). With L the
   matrix I - D^-1 A of its edges, the cost is 0.5 `w_mesh` |L (p - p_src)|^2 over the vertices: the object and floor
   vertices are the same on both sides, so only the slot columns of L act. This is the Laplacian deformation energy
@@ -104,7 +104,7 @@ The object contact rows are stiff, so they take smooth targets: the object poses
 Gaussian filter over time (`obj_smooth`, 1.5 frames at 30 fps), and the rows of a slot lose weight where the point of
 the object under it jumps (`obj_jerk`). The non-penetration rows keep the given poses.
 
-Ground gap rows (`w_ground_gap`, off by default) hold a body in ground contact at the mean height of its source
+Ground gap rows (`w_ground_gap`) hold a body in ground contact at the mean height of its source
 slots over the ground, one row per body and frame. With the object rows on, they keep a stance foot down when the
 hands are pulled to a low object.
 

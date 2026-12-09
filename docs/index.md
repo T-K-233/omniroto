@@ -12,6 +12,7 @@ robot joint positions at every frame, with one SQP over the whole clip.
 | `roto.SqpConfig` | the weights, margins and iteration budget |
 | `roto.solve` | one SQP over the whole clip; it returns `(q, info)` |
 | `roto.solve_clip` | `solve`, then the QA record and the npz of the command line |
+| `roto.omni` | OmniRoto mode: the same, with scene objects ([omniroto.md](omniroto.md)) |
 
 ## Quickstart
 

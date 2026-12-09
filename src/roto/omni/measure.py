@@ -1,35 +1,20 @@
-import argparse
-import json
-import time
-from pathlib import Path
+from dataclasses import replace
 
 import mujoco
 import numpy as np
 
-import roto
-from roto import collision, kin
-from roto.datasets import body19, soma
-from roto.ground import FLOOR
-from roto.retarget import objects
-from roto.retarget.clip import clip_robot
-from roto.retarget.contacts import COUNT_FADE, fade
+from .. import collision, kin
+from ..ground import FLOOR
+from ..retarget import qa
+from ..retarget.clip import clip_robot
+from ..retarget.contacts import COUNT_FADE, fade
+from . import objects
+from .config import OmniConfig
 
-OFF = dict(w_obj_contact=0.0, w_obj_gap=0.0)
-W_MESH = 100.0
-VARIANTS = {
-    "base": dict(objects=False),
-    "coll": dict(**OFF),
-    "contact": dict(),
-    "mesh": dict(**OFF, w_mesh=W_MESH),
-    "both": dict(w_mesh=W_MESH),
-    "combined": dict(w_mesh=W_MESH, w_ground_gap=100.0),
-    "combined_hard": dict(w_mesh=W_MESH, w_ground_gap=100.0, stance="hard"),
-    "base_hard": dict(objects=False, stance="hard"),
-    "omni": dict(**OFF, w_mesh=W_MESH, w_point=0.02, w_normal=0.01, stance="hard"),
-}
 KEPT_GAP = 0.01
 PEN_DEPTH = 0.005
 QUERY = 0.5
+FRAME_SLACK = 2
 
 
 def object_measures(q: np.ndarray, clip, robot, cfg) -> dict:
@@ -101,59 +86,27 @@ def tracking(q: np.ndarray, clip, robot) -> dict:
     return dict(track_mm_mean=float(e.mean()), track_mm_p95=float(np.percentile(e, 95)))
 
 
-def main() -> None:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("kind", choices=("body19", "soma"))
-    ap.add_argument("input")
-    ap.add_argument("out")
-    ap.add_argument("--variant", required=True)
-    ap.add_argument("--robot", default="unitree_g1")
-    ap.add_argument("--rig", default=str(soma.RIG))
-    ap.add_argument("--start", type=float, default=0.0)
-    ap.add_argument("--end", type=float)
-    ap.add_argument("--meshes", help="FILE.json:KEY, the object type -> OBJ map of body19 clips")
-    ap.add_argument("--kinds", help="comma-separated object types to keep (default: every type with a mesh)")
-    ap.add_argument("--set", action="append", default=[], metavar="NAME=VALUE", help="SqpConfig override")
-    ap.add_argument("--name", help="output folder (default: the variant)")
-    args = ap.parse_args()
-    opts = dict(VARIANTS[args.variant])
-    for kv in args.set:
-        k, v = kv.split("=")
-        opts[k] = v if k == "stance" else type(getattr(roto.SqpConfig(), k))(float(v))
-    use_objects = opts.pop("objects", True)
-    cfg = roto.SqpConfig(**opts)
-    robot = roto.load_robot(args.robot)
-    t0 = time.perf_counter()
-    if args.kind == "soma":
-        clip = full = soma.load_clip(args.input, robot, args.rig)
-    else:
-        meshes = None
-        if args.meshes:
-            path, key = args.meshes.rsplit(":", 1)
-            meshes = json.loads(Path(path).read_text())[key]
-        full = body19.load_clip(args.input, robot, args.rig, args.start, args.end, meshes,
-                                None if not args.kinds else tuple(args.kinds.split(",")))
-        clip = full if use_objects else body19.without_objects(full)
-    out = Path(args.out) / (args.name or args.variant)
-    out.mkdir(parents=True, exist_ok=True)
-    rec = roto.solve_clip(clip, robot, out / f"{full.name}.npz", t0=t0, cfg=cfg)
-    with np.load(out / f"{full.name}.npz") as z:
-        q = z["qpos"].astype(np.float64)
-        final = json.loads(str(z["info"]))["final"]
-    rec.update(variant=args.name or args.variant, robot=args.robot, cost=final, **tracking(q, full, robot))
-    if full.objects:
-        rec.update(object_measures(q, full, robot, cfg))
-        if not clip.objects:
-            with np.load(out / f"{full.name}.npz") as z:
-                arrays = {k: z[k] for k in z.files}
-            np.savez_compressed(out / f"{full.name}.npz", **arrays, **full.arrays({}))
-    (out / f"{full.name}.json").write_text(json.dumps(rec, indent=1))
-    keep = ("frames", "seconds", "iterations", "reason", "track_mm_mean", "obj_gap_mm_med", "obj_gap_mm_p95",
-            "obj_kept", "end_gap_mm_med", "end_kept", "obj_gap_err_mm_med", "obj_pen_max_mm", "obj_slip_cms_med",
-            "obj_hand_err_mm")
-    print(json.dumps({k: rec[k] for k in keep if k in rec} | {k: rec["qa"][k] for k in ("slip_cms", "hover_mm_med",
-          "jerk_p99", "selfcol_max_mm", "flags")}))
-
-
-if __name__ == "__main__":
-    main()
+def measure(q: np.ndarray, clip, robot, cfg: OmniConfig | None = None) -> dict:
+    cfg = cfg or OmniConfig()
+    T = min(len(q), len(clip.source.targets))
+    if abs(len(q) - len(clip.source.targets)) > FRAME_SLACK:
+        raise ValueError(f"{len(q)} frames, the clip has {len(clip.source.targets)}")
+    if T < len(clip.source.targets):
+        src = clip.source
+        clip = replace(clip, source=replace(src, targets=src.targets[:T], normal_targets=src.normal_targets[:T],
+                                            toe=src.toe[:T], heel=src.heel[:T]),
+                       objects=tuple(replace(o, points=o.vertices, pos=o.pos[:T], quat=o.quat[:T])
+                                     for o in clip.objects))
+    q = q[:T]
+    model = kin.load_model(robot.model_path)
+    src = clip.source
+    rec = dict(frames=T, qa=dict(qa.trajectory_metrics(model, q, src.fps, src.toe, src.heel,
+                                                       clip_robot(clip, robot).slots, src.targets, clip.ground, cfg),
+                                 vel_cap_hits=0, flags=[]),
+               **tracking(q, clip, robot), **object_measures(q, clip, robot, cfg))
+    joints, dofs, qadr = qa.hinges(model)
+    dq = np.abs(np.diff(q[:, qadr], axis=0))
+    rec["qa"]["vel_cap_hits"] = int((dq > 1.001 * qa.velocity_limits(model)[dofs] / src.fps).sum())
+    rec["limit_viol_deg"] = float(np.rad2deg(np.maximum(model.jnt_range[joints, 0] - q[:, qadr],
+                                                        q[:, qadr] - model.jnt_range[joints, 1]).max()))
+    return rec

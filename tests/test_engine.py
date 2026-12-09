@@ -1,5 +1,4 @@
 import itertools
-from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -8,7 +7,8 @@ import conftest
 import roto
 from roto import _core, ground, ocp
 from roto.hull import Hull, closest_on_triangles
-from roto.retarget import SqpConfig, objects, warm
+from roto.omni import ObjectProblem, OmniConfig, OmniSolver, objects
+from roto.retarget import SqpConfig, warm
 from roto.retarget import solver as solver_mod
 from roto.retarget.solver import Solver
 from test_ocp import _dense_reference, _random_problem
@@ -49,13 +49,13 @@ def test_the_step_qp_does_not_depend_on_the_thread_count(seed):
         assert other.pred == one.pred and other.slope == one.slope
 
 
-@pytest.mark.parametrize("cfg", [SqpConfig(), SqpConfig(w_mesh=5.0, w_ground_gap=50.0)], ids=["base", "mesh"])
+@pytest.mark.parametrize("cfg", [SqpConfig(), OmniConfig(w_mesh=5.0, w_ground_gap=50.0)], ids=["base", "mesh"])
 def test_the_solution_does_not_depend_on_the_thread_count(tmp_path, monkeypatch, cfg):
     prob = conftest.fixture_problem(tmp_path, conftest.robot())
     out = []
     for n in (1, 2, 5):
         monkeypatch.setenv("ROTO_THREADS", str(n))
-        q, info = Solver(prob, cfg).solve()
+        q, info = (OmniSolver if isinstance(cfg, OmniConfig) else Solver)(prob, cfg).solve()
         out.append((q, info["iterations"], info["final"], info["warm_start"]["qp_iters_total"]))
     for q, its, final, warm_its in out[1:]:
         assert np.array_equal(q, out[0][0]) and its == out[0][1] and final == out[0][2] and warm_its == out[0][3]
@@ -156,7 +156,7 @@ def test_the_gap_cost_of_the_engine_is_the_gap_cost_of_its_rows(tmp_path, seed):
     c = base.targets.mean(axis=1) + [0.15, 0.0, 0.0] + 0.006 * rng.normal(size=(T, 3)).cumsum(axis=0)
     quat = rng.normal(size=4)
     blob = objects.SceneObject("blob", pts, c, np.tile(quat / np.linalg.norm(quat), (T, 1)))
-    sv = Solver(replace(base, objects=(blob,)), SqpConfig(w_ground_gap=50.0))
+    sv = OmniSolver(ObjectProblem(**vars(base), objects=(blob,)), OmniConfig(w_ground_gap=50.0, w_mesh=0.0))
     q = np.tile(sv.bind_qpos, (T, 1))
     q[:, :3] = c + 0.1 * rng.normal(size=(T, 3))
     q[:, 2] = np.maximum(q[:, 2], 0.6)

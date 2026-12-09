@@ -13,8 +13,8 @@ from roto.retarget.problem import ASSET_DIR, REPO_ROOT
 
 RUNNING = conftest.PARC / "initial" / "running" / "dm_beyond_running_000.pkl"
 CORE = "roto.kin, roto.collision, roto.ground, roto.hull, roto.ocp"
-ABOVE = {"roto": ("roto.",), CORE: ("roto.retarget", "roto.datasets", "roto.cli"),
-         "roto.retarget": ("roto.datasets", "roto.cli")}
+ABOVE = {"roto": ("roto.",), CORE: ("roto.retarget", "roto.datasets", "roto.omni", "roto.cli"),
+         "roto.retarget": ("roto.datasets", "roto.omni", "roto.cli"), "roto.omni": ("roto.datasets", "roto.cli")}
 
 
 def test_every_root_name_is_the_object_of_roto_retarget():
@@ -27,7 +27,7 @@ def test_every_root_name_is_the_object_of_roto_retarget():
         roto.no_such_name
 
 
-@pytest.mark.parametrize("modules", ABOVE, ids=["roto", "core", "retarget"])
+@pytest.mark.parametrize("modules", ABOVE, ids=["roto", "core", "retarget", "omni"])
 def test_a_layer_loads_no_module_above_it(modules):
     code = f"import sys, {modules}; roto.__version__; print(*sys.modules)"
     loaded = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True).stdout.split()

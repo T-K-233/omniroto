@@ -7,18 +7,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
-- Scene objects of a clip (`Problem.objects`, `retarget/objects.py`): rigid convex objects with a given pose per
-  frame. The colliders keep off them, and the object contact rule holds the slots that touch an object in the source
-  on it: tangential rows in the frame of the object and gap rows along its normal.
-- The interaction mesh of OmniRetarget as a cost term of the whole-clip problem (`w_mesh`, `retarget/mesh.py`).
-- Ground gap rows along the ground normal (`w_ground_gap`) and a heavier weight on planted ground rows
-  (`stance="hard"`, `w_stance`); both off by default.
+- OmniRoto mode, the subpackage `roto.omni` (docs/omniroto.md): roto's problem with scene objects
+  (`ObjectProblem`, `ObjectClip`, `SceneObject`), rigid convex objects with a given pose per frame. The colliders keep
+  off them, and the object contact rule holds the slots that touch an object in the source on it: tangential rows in
+  the frame of the object and gap rows along its normal. It adds the interaction mesh of OmniRetarget as a cost term
+  of the whole-clip problem (`w_mesh`, `omni/mesh.py`), ground gap rows along the ground normal (`w_ground_gap`) and
+  a heavier weight on planted ground rows (`stance="hard"`, `w_stance`). Its settings `OmniConfig` extend
+  `SqpConfig` and default to OmniRoto; its solver `OmniSolver` extends `Solver` through four scene hooks. roto mode
+  (`roto`, `roto.retarget`) never imports `roto.omni`, and its settings and problem have none of these terms.
 - The C++ engine of the solver (`roto._core.Engine`, `cpp/engine.cpp`): the frame evaluation, the stages of the step
   QPs, the line-search trials, the frame problems of the warm start and the root shift run in C++ on OpenMP threads
   (`ROTO_THREADS`); Python keeps the control flow. The gap rows read the hull distance from a grid of cells over
   the hull, with the values of the tree to the bit.
-- A reader of 19-body clips with objects, scaled to the robot with their objects (`roto.datasets.body19`), and the
-  study scripts `scripts/omni_run.py` and `scripts/omni_measure.py`.
+- A reader of 19-body clips with objects, scaled to the robot with their objects (`roto.omni.body19`), the object
+  measures (`roto.omni.measure`) and the command `roto-omni` (`run`, `measure`, `export`).
 
 ### Changed
 

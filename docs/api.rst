@@ -3,7 +3,8 @@ API reference
 
 ``import roto`` gives the names below, each the object of the same name in ``roto.retarget``; the first use of one
 loads that package. Each reader of ``roto.datasets`` has ``load_clip(input, robot, ...)``, which returns a
-``roto.Clip``.
+``roto.Clip``. ``roto.omni`` holds OmniRoto mode, the clips with scene objects (`OmniRoto mode`_); ``roto`` and
+``roto.retarget`` never import it.
 
 Robots
 ------
@@ -78,8 +79,6 @@ Sources, clips and problems
    ``slots``
       Robot slot fields of the source's own binding (a PARC clip: ``Robot.parc``); they replace those of
       retarget_slots.npz in the problem and the QA. None for the SOMA binding of retarget_slots.npz.
-   ``objects``
-      ``Problem.objects``: the scene objects of the clip, none by default.
 
 .. autoclass:: roto.Problem
 
@@ -118,18 +117,14 @@ Sources, clips and problems
    ``ground``
       (P, 6) boxes of the static ground (``roto.ground``): ``roto.ground.FLOOR``, the floor plane z = 0, or
       the boxes of a terrain.
-   ``objects``
-      Scene objects (``roto.retarget.objects.SceneObject``), each with its pose at every frame; none by
-      default.
 
 .. autofunction:: roto.build_problem
 
-   The Problem of ``clip`` on ``robot`` (``clip_robot``).
+   The Problem of ``clip`` on ``robot`` (``clip.problem``, with the slots of ``clip_robot``).
 
 .. autofunction:: roto.problem_from_source
 
-   The Problem of the source ``src`` on ``robot`` on the ground ``ground`` (``Problem.ground``) with the scene
-   objects ``objects`` (``Problem.objects``).
+   The Problem of the source ``src`` on ``robot`` on the ground ``ground`` (``Problem.ground``).
 
 Solving
 -------
@@ -171,6 +166,61 @@ Solving
       Collision. L1 weight per metre of clearance violation, on the self pairs (``collision.tree_pairs``).
    ``max_iter``
       Iteration budget of the SQP.
+.. autofunction:: roto.solve
+
+   Whole-trajectory SQP of one problem -> (q (T, nq) float64, info dict).
+
+.. autofunction:: roto.solve_clip
+
+   Solve ``clip`` on ``robot`` with ``solver`` (default ``roto.solve``) and write the npz ``out`` atomically -> the
+   summary record of the clip.
+
+   The npz holds qpos, fps, stem, joint_names, info and the fields of ``clip.arrays(info)``. ``info`` is the solver
+   info plus the QA record ``qa`` (``qa.clip_qa``), the ``versions`` of the code, asset and input files, and
+   ``clip.info``. ``stem`` defaults to ``clip.name``; ``t0`` is the clip start time (``time.perf_counter``; default:
+   the call time). A missing input file raises before the solve.
+
+.. autoclass:: roto.Solver
+
+   The SQP of one ``Problem``: model, slots, targets, contact rows, floor samples, collision pairs. A subclass adds
+   terms through four hooks, each empty here: ``scene_model`` (the solver model, with the bodies and geoms of the
+   scene), ``scene_rows`` (rows after the ground contact rows), ``scene_pairs`` (collision pairs of the robot with
+   the scene) and ``scene_settings`` (engine settings of those terms).
+
+Readers
+-------
+
+.. autofunction:: roto.datasets.soma.load_clip
+
+   The Clip of a SOMA BVH clip on ``robot`` with the SOMA rig ``rig`` (``bound_rig``): the source with its floor
+   (``estimate_floor`` on the human, the targets over smpl_scale, from the slots of the robot's foot bodies) at z = 0,
+   on the floor plane, the file stem as name, the info fields ``bvh``, ``scale`` (smpl_scale) and ``source_floor``
+   (the floor estimate, on the human) and the rig file in ``files``.
+
+.. autofunction:: roto.datasets.soma.prepare
+
+   Write the SOMA rig at the uniform shape of BONES-SEED (``build_rig`` on SHAPE_FILE of the BONES-SEED download
+   ``bones_seed``) to the path ``rig``, atomically (``write_npz``) -> ``rig``. ``soma_x``: the SOMA-X assets; None
+   downloads those of the installed py-soma-x (``soma.assets.get_assets_dir``).
+
+.. autofunction:: roto.datasets.parc.load_clip
+
+   The Clip of a PARC clip file (``parc_clip``) on ``robot``: the terrain as its ground, the file stem as name,
+   the slot fields of the PARC binding and parc_targets.npz as an input file. The npz fields of ``arrays`` hold the
+   terrain in the retarget frame, which is the output frame because a clip on its own ground has no floor shift.
+
+OmniRoto mode
+-------------
+
+``from roto import omni``: roto's problem plus scene objects, the object contact rule, the interaction mesh and the
+ground gap rows (:doc:`formulation`, :doc:`omniroto`). Its solver is
+a subclass of ``roto.Solver`` on the same engine.
+
+.. autoclass:: roto.omni.OmniConfig
+
+   ``roto.SqpConfig`` plus the settings below. The defaults are OmniRoto (``roto-omni run --variant combined``).
+   A ``stance`` other than "soft" or "hard", or ``obj_margin`` above ``coll_margin``, raises ValueError.
+
    ``stance``
       "soft": every ground contact row at ``w_contact``. "hard": the rows of a planted body (zero
       displacement targets) at ``w_stance``, an exact penalty that holds them as the collision term holds a pair.
@@ -218,41 +268,38 @@ Solving
       Tracking. Share of the point weight that a slot loses at an object (1 at ``obj_contact_zero``
       from it, 0 from MESH_FAR on): the interaction mesh takes over what the absolute target gives up.
 
-.. autofunction:: roto.solve
+.. autoclass:: roto.omni.SceneObject
 
-   Whole-trajectory SQP of one problem -> (q (T, nq) float64, info dict).
+   A rigid object: the convex hull of ``points`` (object frame, m) with its pose at every frame, ``pos`` (T, 3) and
+   ``quat`` (T, 4, w x y z).
 
-.. autofunction:: roto.solve_clip
+.. autoclass:: roto.omni.ObjectProblem
 
-   Solve ``clip`` on ``robot`` and write the npz ``out`` atomically -> the summary record of the clip.
+   A ``roto.Problem`` with ``objects``, a tuple of ``SceneObject`` with a pose at every frame of the targets.
 
-   The npz holds qpos, fps, stem, joint_names, info and the fields of ``clip.arrays(info)``. ``info`` is the solver
-   info plus the QA record ``qa`` (``qa.clip_qa``), the ``versions`` of the code, asset and input files, and
-   ``clip.info``. ``stem`` defaults to ``clip.name``; ``t0`` is the clip start time (``time.perf_counter``; default:
-   the call time). A missing input file raises before the solve.
+.. autoclass:: roto.omni.ObjectClip
 
-.. autoclass:: roto.Solver
+   A ``roto.Clip`` with ``objects``; its ``problem`` is an ``ObjectProblem``.
 
-   The SQP of one ``Problem``: model, slots, targets, contact rows, floor samples, collision pairs.
+.. autofunction:: roto.omni.problem_from_source
 
-Readers
--------
+   ``roto.problem_from_source`` with the scene objects ``objects``.
 
-.. autofunction:: roto.datasets.soma.load_clip
+.. autofunction:: roto.omni.solve
 
-   The Clip of a SOMA BVH clip on ``robot`` with the SOMA rig ``rig`` (``bound_rig``): the source with its floor
-   (``estimate_floor`` on the human, the targets over smpl_scale, from the slots of the robot's foot bodies) at z = 0,
-   on the floor plane, the file stem as name, the info fields ``bvh``, ``scale`` (smpl_scale) and ``source_floor``
-   (the floor estimate, on the human) and the rig file in ``files``.
+   ``roto.solve`` with the OmniRoto terms -> (q, info); ``cfg`` defaults to ``OmniConfig()``. The info adds
+   ``n_objects`` and ``n_gap_rows``.
 
-.. autofunction:: roto.datasets.soma.prepare
+.. autofunction:: roto.omni.solve_clip
 
-   Write the SOMA rig at the uniform shape of BONES-SEED (``build_rig`` on SHAPE_FILE of the BONES-SEED download
-   ``bones_seed``) to the path ``rig``, atomically (``write_npz``) -> ``rig``. ``soma_x``: the SOMA-X assets; None
-   downloads those of the installed py-soma-x (``soma.assets.get_assets_dir``).
+   ``roto.solve_clip`` with ``roto.omni.solve``.
 
-.. autofunction:: roto.datasets.parc.load_clip
+.. autoclass:: roto.omni.OmniSolver
 
-   The Clip of a PARC clip file (``parc_clip``) on ``robot``: the terrain as its ground, the file stem as name,
-   the slot fields of the PARC binding and parc_targets.npz as an input file. The npz fields of ``arrays`` hold the
-   terrain in the retarget frame, which is the output frame because a clip on its own ground has no floor shift.
+   ``roto.Solver`` with the hooks of the OmniRoto terms. It also solves a ``roto.Problem`` (no objects).
+
+.. autofunction:: roto.omni.body19.load_clip
+
+   The ObjectClip of a 19-body clip npz on ``robot`` (:doc:`omniroto`): the window ``start`` to ``end`` s, the
+   human and its objects scaled to the robot and timed by roto's time rule, the objects of the types in
+   ``meshes`` (type -> OBJ file), only those of ``kinds`` when given.

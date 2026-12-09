@@ -9,6 +9,7 @@ from roto.retarget.problem import REPO_ROOT
 
 QUICKSTART = REPO_ROOT / "examples" / "quickstart.py"
 SYNTHETIC = REPO_ROOT / "examples" / "synthetic_source.py"
+OBJECT = REPO_ROOT / "examples" / "synthetic_object.py"
 
 
 def test_every_copy_of_the_quickstart_is_the_example():
@@ -16,6 +17,7 @@ def test_every_copy_of_the_quickstart_is_the_example():
         code = example.read_text()
         for page in ("README.md", "docs/index.md", "docs/quickstart.md"):
             assert code in re.findall(r"```python\n(.*?)```", (REPO_ROOT / page).read_text(), re.S), (example, page)
+    assert OBJECT.read_text() in re.findall(r"```python\n(.*?)```", (REPO_ROOT / "docs/omniroto.md").read_text(), re.S)
 
 
 def test_the_synthetic_example_solves_without_data():

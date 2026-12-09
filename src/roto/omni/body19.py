@@ -4,11 +4,11 @@ from pathlib import Path
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from ..retarget.clip import Clip
-from ..retarget.objects import SceneObject
+from ..datasets import soma as soma_reader
+from ..datasets import timing
 from ..retarget.problem import Robot, Source
-from . import soma as soma_reader
-from . import timing
+from .objects import SceneObject
+from .problem import ObjectClip
 
 BODIES = ("pelvis", "left_hip", "left_knee", "left_foot", "left_toe", "right_hip", "right_knee", "right_foot",
           "right_toe", "waist", "chest", "neck", "head", "left_shoulder", "left_elbow", "left_hand", "right_shoulder",
@@ -100,7 +100,7 @@ def skin(pos: np.ndarray, rot: np.ndarray, off: np.ndarray, W: np.ndarray) -> np
 
 
 def load_clip(npz: str | Path, robot: Robot, rig: str | Path = soma_reader.RIG, start: float = 0.0,
-              end: float | None = None, meshes: dict | None = None, kinds: tuple | None = None) -> Clip:
+              end: float | None = None, meshes: dict | None = None, kinds: tuple | None = None) -> ObjectClip:
     soma = soma_reader.bound_rig(robot, rig)
     with np.load(npz) as z:
         data = {k: z[k] for k in z.files}
@@ -154,11 +154,11 @@ def load_clip(npz: str | Path, robot: Robot, rig: str | Path = soma_reader.RIG, 
                      **{f"obj_faces_{i}": o.faces for i, o in enumerate(scene)}))
 
     stem = Path(npz).stem
-    return Clip(source=src, name=f"{stem}_{lo}_{hi}",
+    return ObjectClip(source=src, name=f"{stem}_{lo}_{hi}",
                 info=dict(input=str(npz), scale=s, human_scale=s_h, source_floor=floor, window=[lo, hi],
                           objects=[o.name for o in scene]),
                 files={"soma_rig": Path(rig)}, arrays=arrays, objects=scene)
 
 
-def without_objects(clip: Clip) -> Clip:
+def without_objects(clip: ObjectClip) -> ObjectClip:
     return replace(clip, objects=(), arrays=None)

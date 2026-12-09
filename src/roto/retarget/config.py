@@ -17,23 +17,6 @@ class SqpConfig:
     coll_margin: float = 0.01
     w_coll: float = 1e4
     max_iter: int = 30
-    stance: str = "soft"
-    w_stance: float = 1e4
-    obj_collide: bool = True
-    obj_margin: float = 0.002
-    w_obj_contact: float = 100.0
-    w_obj_gap: float = 100.0
-    obj_snap: bool = True
-    obj_jerk: float = 150.0
-    obj_smooth: float = 1.5
-    w_ground_gap: float = 0.0
-    obj_contact_full: float = 0.04
-    obj_contact_zero: float = 0.08
-    w_mesh: float = 0.0
-    mesh_slots: int = 96
-    mesh_obj_samples: int = 64
-    mesh_ground: bool = True
-    point_fade: float = 0.0
 
 
 DELTA_MIN, DELTA_MAX = 1e-3, 0.3

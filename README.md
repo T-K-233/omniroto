@@ -7,6 +7,16 @@ whole-clip problem ([docs/formulation.md](docs/formulation.md#objects-and-the-in
 beside roto 0.1.0 and OmniRetarget on four clips ([docs/gallery.md](docs/gallery.md#omniroto-on-clips-with-an-object));
 roto's own gallery of clips without objects is on that page too.
 
+The package has two modes on one solver engine:
+
+| mode | for | package | settings | command |
+|---|---|---|---|---|
+| roto | clips on the floor or a PARC terrain | `roto` | `roto.SqpConfig` | `roto` |
+| OmniRoto | clips with scene objects | `roto.omni` | `roto.omni.OmniConfig` | `roto-omni` |
+
+`roto.omni` extends roto's problem, solver and settings by subclassing them, and roto mode never imports it
+([docs/omniroto.md](docs/omniroto.md)).
+
 roto retargets human motion onto MuJoCo humanoid robots. It solves each clip as one trajectory optimization over the
 robot joint positions at every frame, with one sequential quadratic programming (SQP) solve over the whole clip.
 Joint ranges, the ranges of the MJCF's limited fixed tendons, joint velocity limits and the ground (the floor, or a PARC
@@ -88,6 +98,10 @@ print(record["qa"])
 Run it as `uv run python examples/quickstart.py CLIP.bvh OUT.npz`. [docs/quickstart.md](docs/quickstart.md) explains
 each line; [examples/](examples/README.md) holds one script per source.
 
+OmniRoto mode solves a clip with objects: `omni.solve(omni.problem_from_source(src, robot, objects=(box,)))`, with
+`box` an `omni.SceneObject`, a convex hull with a pose at every frame. `uv run python examples/synthetic_object.py`
+runs the leaning G1 with its right hand on a box, with no data ([docs/omniroto.md](docs/omniroto.md#python)).
+
 ## Inputs
 
 | source | commands | input |
@@ -106,10 +120,12 @@ uv run roto one CLIP.bvh OUT.npz
 uv run roto run --stems STEMS.txt --bvh-root BVH_ROOT --out OUT --workers N
 uv run roto parc CLIP.pkl OUT.npz
 uv run roto run_parc --release RELEASE --out OUT --workers N
+uv run roto-omni run body19 CLIP.npz OUT --meshes MESHES.json:KEY
 ```
 
 `prepare` builds the SOMA rig once. `--robot` takes a robot name or an asset directory path. `run` and `run_parc`
-solve each clip in its own process.
+solve each clip in its own process. `roto-omni run` solves one 19-body clip with its objects
+([docs/omniroto.md](docs/omniroto.md#command-line)).
 [docs/cli.md](docs/cli.md) gives every option.
 
 ## Output
@@ -135,6 +151,7 @@ in flight. A PARC clip adds its terrain. `run` and `run_parc` append one line pe
 - [docs/sources.md](docs/sources.md): the input files of each source, and a source of your own
 - [docs/robots.md](docs/robots.md): the robots, their files, and adding a robot
 - [docs/cli.md](docs/cli.md): the `roto` command
+- [docs/omniroto.md](docs/omniroto.md): OmniRoto mode: clips with objects, `roto.omni` and `roto-omni`
 - [docs/output.md](docs/output.md): the npz, the solver info, the summary line, the QA record
 - [docs/formulation.md](docs/formulation.md): the cost, the hard constraints, the solver, the known limitations
 - [docs/development.md](docs/development.md): layout, tests, lint, docs build, tools

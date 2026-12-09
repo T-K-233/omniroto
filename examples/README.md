@@ -9,6 +9,7 @@ robot of `roto.ROBOTS`; for `parc_g1.py`, one with a PARC binding.
 | script | input | robot | the same as |
 |---|---|---|---|
 | `synthetic_source.py` | none: the bind pose of the robot, leaning | `unitree_g1` | |
+| `synthetic_object.py` | none: the same with the right hand on a box (OmniRoto mode, `roto.omni`) | `unitree_g1` | |
 | `quickstart.py CLIP.bvh OUT.npz` | one SOMA BVH clip | `a3_ultra_t3d0` | `roto one` |
 | `soma_bvh_a3.py CLIP.bvh OUT.npz [--robot NAME]` | one SOMA BVH clip | `a3_ultra_t3d0` | `roto one` |
 | `parc_g1.py CLIP.pkl OUT.npz [--robot NAME]` | one PARC clip file | `unitree_g1` | `roto parc --robot unitree_g1` |

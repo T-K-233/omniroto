@@ -10,8 +10,8 @@ from scipy.spatial.transform import Rotation
 from .. import ground
 from ..ground import model_with_boxes
 from ..hull import Hull
-from .config import SqpConfig
-from .contacts import ContactRows, fade, huber, tangents
+from ..retarget.contacts import ContactRows, fade, huber, tangents
+from .config import OmniConfig
 
 BODY_PREFIX = "object_"
 SNAP_CLEAR = 0.003
@@ -105,7 +105,7 @@ def smoothed(o: SceneObject, sigma: float) -> SceneObject:
     return out
 
 
-def steadiness(src: SourceDistances, objects: tuple, fps: float, cfg: SqpConfig) -> list[np.ndarray]:
+def steadiness(src: SourceDistances, objects: tuple, fps: float, cfg: OmniConfig) -> list[np.ndarray]:
     out = []
     for o, x in zip(objects, src.x):
         T = len(x)
@@ -124,7 +124,7 @@ def steadiness(src: SourceDistances, objects: tuple, fps: float, cfg: SqpConfig)
 
 
 def contact_rows(src: SourceDistances, objects: tuple, slot_body: np.ndarray, fps: float,
-                 cfg: SqpConfig, sigma: float = 0.0) -> ContactRows:
+                 cfg: OmniConfig, sigma: float = 0.0) -> ContactRows:
     T = len(src.x[0]) if objects else 0
     rows = ContactRows(np.zeros((T, 0)), *([[] for _ in range(max(T - 1, 0))] for _ in range(7)))
     for o, x, h, g in zip(objects, src.x, src.h, steadiness(src, objects, fps, cfg)):
@@ -166,7 +166,7 @@ def merge_rows(a: ContactRows, b: ContactRows) -> ContactRows:
                                    for k in ContactRows._fields[1:]))
 
 
-def gap_rows(src: SourceDistances, slot_body: np.ndarray, end_bodies: np.ndarray, cfg: SqpConfig,
+def gap_rows(src: SourceDistances, slot_body: np.ndarray, end_bodies: np.ndarray, cfg: OmniConfig,
              steady: list[np.ndarray] | None = None, sigma: float = 0.0) -> list[list[tuple]]:
     T = len(src.h[0]) if src.h else 0
     out, floor = [[] for _ in range(T)], cfg.obj_margin + SNAP_CLEAR
@@ -191,7 +191,7 @@ def gap_rows(src: SourceDistances, slot_body: np.ndarray, end_bodies: np.ndarray
 
 
 def scene_rows(targets: np.ndarray, objects: tuple, slot_body: np.ndarray, end_bodies: np.ndarray, fps: float,
-               cfg: SqpConfig) -> tuple[ContactRows | None, list | None, tuple, np.ndarray | None]:
+               cfg: OmniConfig) -> tuple[ContactRows | None, list | None, tuple, np.ndarray | None]:
     if not objects:
         return None, None, objects, None
     sigma = cfg.obj_smooth * fps / 30.0
@@ -206,7 +206,7 @@ def scene_rows(targets: np.ndarray, objects: tuple, slot_body: np.ndarray, end_b
 
 
 def ground_gap_rows(gap: list | None, height: np.ndarray, slot_body: np.ndarray, fps: float,
-                    cfg: SqpConfig) -> list | None:
+                    cfg: OmniConfig) -> list | None:
     if cfg.w_ground_gap <= 0:
         return gap
     gap = gap or [[] for _ in range(len(height))]

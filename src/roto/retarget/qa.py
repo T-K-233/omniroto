@@ -1,3 +1,5 @@
+from dataclasses import fields
+
 import mujoco
 import numpy as np
 from scipy.spatial import ConvexHull, QhullError
@@ -158,7 +160,7 @@ def clip_qa(q: np.ndarray, info: dict, src: Source, model: mujoco.MjModel, slots
                vel_cap_joints=sorted(names[j] for j in np.flatnonzero(cap.any(axis=0))),
                tendon_viol_max=float(t_viol.max(initial=0.0)), source_floor=info.get("source_floor"),
                **trajectory_metrics(model, q, fps, src.toe, src.heel, slots, src.targets, ground,
-                                    SqpConfig(**info["config"])))
+                                    SqpConfig(**{f.name: info["config"][f.name] for f in fields(SqpConfig)})))
     out["flags"] = qa_flags(out, info["reason"])
     return out
 

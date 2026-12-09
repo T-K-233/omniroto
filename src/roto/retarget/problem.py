@@ -47,7 +47,6 @@ class Problem:
     floor_hull_tol: float
     rest_qpos: np.ndarray
     ground: np.ndarray
-    objects: tuple = ()
 
     def __post_init__(self):
         self.fps, self.floor_hull_tol = float(self.fps), float(self.floor_hull_tol)
@@ -73,10 +72,6 @@ class Problem:
         if (self.point_costs < 0).any() or (self.normal_costs < 0).any():
             raise ValueError("point_costs and normal_costs are >= 0 (0: not tracked)")
         self.ground = check_ground(self.ground)
-        self.objects = tuple(self.objects)
-        for o in self.objects:
-            if len(o.pos) != T or len(o.quat) != T:
-                raise ValueError(f"object {o.name} has {len(o.pos)} poses for {T} frames")
 
 
 @dataclass
@@ -125,7 +120,7 @@ def load_robot(robot: str | Path = ASSET_DIR) -> Robot:
                  rest_qpos=np.vstack([model.qpos0[None], bind[None]]), parc=parc)
 
 
-def problem_from_source(src: Source, robot: Robot, ground: np.ndarray = FLOOR, objects: tuple = ()) -> Problem:
+def problem_from_source(src: Source, robot: Robot, ground: np.ndarray = FLOOR) -> Problem:
     return Problem(model_path=robot.model_path, fps=src.fps, targets=src.targets, normal_targets=src.normal_targets,
-                   bind_qpos=robot.bind_qpos, rest_qpos=robot.rest_qpos, ground=ground, objects=objects,
+                   bind_qpos=robot.bind_qpos, rest_qpos=robot.rest_qpos, ground=ground,
                    **{name: robot.slots[name] for name in SLOT_FIELDS})

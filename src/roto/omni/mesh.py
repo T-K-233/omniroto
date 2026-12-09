@@ -5,7 +5,7 @@ from scipy import sparse
 from scipy.spatial import Delaunay, QhullError
 
 from .. import threads
-from .config import SqpConfig
+from .config import OmniConfig
 
 LATTICE = 0.2
 LATTICE_REACH = 0.5
@@ -39,7 +39,7 @@ def laplacian(points: np.ndarray, m: int | None = None) -> sparse.csr_matrix:
 
 
 class InteractionMesh:
-    def __init__(self, targets: np.ndarray, objects: tuple, ground: np.ndarray, cfg: SqpConfig):
+    def __init__(self, targets: np.ndarray, objects: tuple, ground: np.ndarray, cfg: OmniConfig):
         self.sel = farthest_points(targets[0], cfg.mesh_slots)
         M = len(self.sel)
         samples = [o.samples(cfg.mesh_obj_samples) for o in objects]
