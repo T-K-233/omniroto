@@ -102,8 +102,9 @@ arms, so its hand measures on roto's sphere hands are not exact.
 
 Over 21 windows (12 of RoboMoCap, 9 of HiPHI; medians) OmniRoto holds the hands within 1 cm of the object in 99% of
 the source contact frames (roto 46% and 57%, OmniRetarget 13% and 45%) with no penetration of the object. It pays in
-smoothness and time: its joint jerk (99th percentile) is 1.6 times roto's and 0.55 to 0.6 times OmniRetarget's, a
-solve takes 3 to 3.5 times roto's, and a planted foot can slide where the hands are held on an object.
+smoothness: its joint jerk (99th percentile) is 1.6 times roto's and 0.55 to 0.6 times OmniRetarget's, and a planted
+foot can slide where the hands are held on an object. On one thread a window takes 9 to 11 s, against 12.5 to 14.6 s
+for roto 0.1.0 and 107 to 113 s for OmniRetarget; roto's own problem takes 3 s on the engine of 0.2.0.
 
 The clips come from [RoboMoCap](https://arxiv.org/abs/2611.10994) (CC BY 4.0) and from HiPHI of Noitom Robotics
 ([paper](https://arxiv.org/abs/2608.16222)), used under the

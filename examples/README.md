@@ -21,16 +21,17 @@ MJCF md5 in the output info. It needs the `viewer` group: `uv sync --group viewe
 
 ## Run time
 
-The solver is single-threaded. One process on one core of an x86_64 server:
+One process on an Intel Core Ultra 9 285K, on one thread (`ROTO_THREADS=1`) and on the default 16:
 
-| example | clip | output frames | time | iterations, stop |
-|---|---|---|---|---|
-| `synthetic_source.py` | the leaning G1 bind pose | 30 | 1 s | 4, `stationary` |
-| `quickstart.py`, `soma_bvh_a3.py` | BONES-SEED `jump_and_land_light_001__A001` on the A3 | 288 | 31 s | 30, `max_iter` |
-| `soma_bvh_a3.py --robot unitree_g1` | BONES-SEED `kneeling_start_001__A022` on the G1 | 138 | 11 s | 15, `stationary` |
-| `parc_g1.py` | PARC `beyond_speed_vault_005` on the G1 | 83 | 7 s | 11, `stationary` |
+| example | clip | output frames | 1 thread | 16 threads | iterations, stop |
+|---|---|---|---|---|---|
+| `synthetic_source.py` | the leaning G1 bind pose | 30 | 0.4 s | 0.4 s | 4, `stationary` |
+| `synthetic_object.py` | the same with the right hand on a box | 30 | 0.6 s | 0.6 s | 5, `stationary` |
+| `quickstart.py`, `soma_bvh_a3.py` | BONES-SEED `jump_and_land_light_001__A001` on the A3 | 288 | 3.9 s | 1.9 s | 30, `max_iter` |
+| `soma_bvh_a3.py --robot unitree_g1` | BONES-SEED `kneeling_start_001__A022` on the G1 | 138 | 2.0 s | 1.2 s | 16, `stationary` |
 
-The time is the whole script. [docs/formulation.md](../docs/formulation.md#solver) lists the stops.
+The time is the whole script, the median of three runs. `parc_g1.py` (PARC `beyond_speed_vault_005` on the G1,
+83 frames) is not timed here; with 0.1.0 it took 7 s on one core of an x86_64 server, 11 iterations, `stationary`. [docs/formulation.md](../docs/formulation.md#solver) lists the stops.
 
 ## Data
 

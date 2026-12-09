@@ -5,6 +5,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-09
+
 ### Added
 
 - OmniRoto mode, the subpackage `roto.omni` (docs/omniroto.md): roto's problem with scene objects
@@ -82,5 +84,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `examples/`, `scripts/bench.py` and the documentation in `docs/`.
 - The Apache License 2.0 (`LICENSE`).
 
-[Unreleased]: https://github.com/qiayuanl/roto/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/T-K-233/omniroto/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/T-K-233/omniroto/releases/tag/v0.2.0
 [0.1.0]: https://github.com/qiayuanl/roto/releases/tag/v0.1.0

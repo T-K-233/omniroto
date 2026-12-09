@@ -25,8 +25,8 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/qiayuanl/roto"
-Repository = "https://github.com/qiayuanl/roto"
+Homepage = "https://github.com/T-K-233/omniroto"
+Repository = "https://github.com/T-K-233/omniroto"
 
 [project.scripts]
 roto = "roto.cli:main"

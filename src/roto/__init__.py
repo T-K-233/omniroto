@@ -10,7 +10,7 @@ if TYPE_CHECKING:
     from .retarget.solver import Solver, solve
 del TYPE_CHECKING
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = ["ROBOTS", "Clip", "Problem", "Robot", "Solver", "Source", "SqpConfig", "build_problem", "load_robot",
            "problem_from_source", "solve", "solve_clip"]

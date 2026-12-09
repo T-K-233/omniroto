@@ -22,7 +22,7 @@ def test_every_root_name_is_the_object_of_roto_retarget():
     assert "TYPE_CHECKING" not in dir(roto)
     for name in roto.__all__:
         assert getattr(roto, name) is getattr(retarget, name)
-    assert roto.__version__ == "0.1.0"
+    assert roto.__version__ == "0.2.0"
     with pytest.raises(AttributeError):
         roto.no_such_name
 

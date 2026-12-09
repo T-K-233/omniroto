@@ -7,7 +7,7 @@ every output.
 
 - Linux x86_64 with AVX2 and FMA.
 - [uv](https://docs.astral.sh/uv/). It installs Python 3.14 (`.python-version`) when the machine has none.
-- For the C++ core `roto._core`: gcc and g++ (C++17), make, patch and network access to GitHub. scikit-build-core
+- For the C++ core `roto._core`: gcc and g++ (C++17), make and network access to GitLab (the Eigen tarball). scikit-build-core
   fetches CMake 3.26 or later when the machine has none.
 
 ## Steps
@@ -15,7 +15,7 @@ every output.
 Install from a checkout of the repository:
 
 ```
-git clone https://github.com/qiayuanl/roto && cd roto
+git clone https://github.com/T-K-233/omniroto && cd omniroto
 uv sync              # Python 3.14 environment; builds roto's C++ core
 uv run roto --help
 ```

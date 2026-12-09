@@ -35,10 +35,10 @@ from your own BONES-SEED download ([Install](#install)).
 
 ## Install
 
-Linux x86_64 with AVX2 and FMA, [uv](https://docs.astral.sh/uv/) and a C++ toolchain (gcc, g++, make, patch):
+Linux x86_64 with AVX2 and FMA, [uv](https://docs.astral.sh/uv/) and a C++ toolchain (gcc, g++, make):
 
 ```
-git clone https://github.com/qiayuanl/roto && cd roto
+git clone https://github.com/T-K-233/omniroto && cd omniroto
 uv sync              # Python 3.14 environment; builds roto's C++ core
 uv run roto --help
 ```
@@ -77,7 +77,7 @@ q, info = roto.solve(roto.problem_from_source(src, robot))     # one SQP over th
 print(q.shape, info["iterations"], info["reason"])
 ```
 
-`uv run python examples/synthetic_source.py` runs it in about 1 s and prints `(30, 36)`, the SQP iterations and the
+`uv run python examples/synthetic_source.py` runs it in under 1 s and prints `(30, 36)`, the SQP iterations and the
 stop reason `stationary`.
 
 This example solves one BONES-SEED SOMA BVH clip on the A3 and writes its npz:
