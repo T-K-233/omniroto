@@ -995,12 +995,16 @@ class Engine {
   // The ground rows of the linearised frame c.f over the step box [lx, ux] into st.
   void ground_rows(Ctx &c, const double *lx, const double *ux, Stage &st) const {
     const Frame &f = c.f;
-    for (int64_t i : undominated(c, f, lx, ux)) {
+    const VecI keep = undominated(c, f, lx, ux);
+    long row = st.Ws.rows();
+    st.Ws.conservativeResize(row + long(keep.size()), 6);   // once: a row at a time copies the rows before it
+    for (int64_t i : keep) {
       const int64_t s = f.gs[size_t(i)], b = fs_bid_[size_t(s)];
       const Vector3d r = Map<const Eigen::Matrix<double, 3, 3, Eigen::RowMajor>>(c.d->xmat + 9 * b)
                          * fs_local_.row(s).transpose();
-      push_body_row(st, f, b, r, Map<const Vector3d>(f.gg.data() + 3 * i), 1.0, ground_margin_ - f.gd[size_t(i)],
-                    st.Ws, st.sb, st.ls);
+      const Vector3d u = Map<const Vector3d>(f.gg.data() + 3 * i);
+      st.Ws.row(row++) << u.transpose(), r.cross(u).transpose();
+      st.sb.push_back(body_slot(st, f, b)), st.ls.push_back(ground_margin_ - f.gd[size_t(i)]);
       st.sample.push_back(s), st.sample.push_back(f.gp[size_t(i)]);
     }
     for (int64_t i : hull_near(f)) push_hull_row(c, st, f.hull, i);

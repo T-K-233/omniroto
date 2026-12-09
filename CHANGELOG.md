@@ -15,14 +15,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   (`stance="hard"`, `w_stance`); both off by default.
 - The C++ engine of the solver (`roto._core.Engine`, `cpp/engine.cpp`): the frame evaluation, the stages of the step
   QPs, the line-search trials, the frame problems of the warm start and the root shift run in C++ on OpenMP threads
-  (`ROTO_THREADS`); Python keeps the control flow.
+  (`ROTO_THREADS`); Python keeps the control flow. The gap rows read the hull distance from a grid of cells over
+  the hull, with the values of the tree to the bit.
 - A reader of 19-body clips with objects, scaled to the robot with their objects (`roto.datasets.body19`), and the
   study scripts `scripts/omni_run.py` and `scripts/omni_measure.py`.
 
 ### Changed
 
 - The step QPs are solved by roto's own interior-point method on the block-pentadiagonal Hessian of the steps
-  (`cpp/qp.hpp`, on Eigen), factored from both ends of the clip; HPIPM and BLASFEO are no longer built or linked.
+  (`cpp/qp.hpp`, on Eigen and roto's dense kernels `cpp/dense.hpp`), factored from both ends of the clip, an
+  iteration in three passes over the frames; HPIPM and BLASFEO are no longer built or linked.
   This changes every output in its last digits: over the 21 study clips the merit differs by at most 1e-3 relative
   (1.2e-4 without the interaction mesh), and the hard constraints hold to the same 1e-6.
 - `collision.CollisionPairs.query` returns the gradients of its distances and takes no earlier query or pair

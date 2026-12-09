@@ -84,7 +84,8 @@ The extension module `roto._core` (nanobind) holds the numerics of the solver (`
 evaluation with its Jacobians, collision, ground and hull distances, the stages of the step QPs and the QP itself
 (`cpp/qp.hpp`), the trials of the line search, the frame problems of the warm start and the root shift out of the
 ground. Python keeps the control flow of the SQP and of the warm start. The loops over the frames run on OpenMP
-threads, each with its own `mjData`. The install builds the module with scikit-build-core from `CMakeLists.txt` and
+threads, each with its own `mjData`. The QP factors and applies its blocks with roto's own kernels for small dense
+matrices (`cpp/dense.hpp`, AVX2 and FMA). The install builds the module with scikit-build-core from `CMakeLists.txt` and
 `cpp/`.
 
 The build downloads the Eigen 3.4.0 release tarball (headers only) from GitLab and checks its SHA-256;
