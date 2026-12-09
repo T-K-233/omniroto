@@ -60,10 +60,12 @@ def build_problem(clip: Clip, robot: Robot) -> Problem:
     return problem_from_source(clip.source, clip_robot(clip, robot), clip.ground, clip.objects)
 
 
-def versions(robot: Robot, files: dict[str, Path] | None = None) -> dict:
-    """git_commit and git_dirty of REPO_ROOT, and the md5 of the three asset files by file name and of ``files`` by
-    key. The git fields are None without git, outside a checkout, or when REPO_ROOT lies inside another repository's
-    checkout."""
+GIT = None   # (git_commit, git_dirty) fixed by a driver's fork server (cli.preload): its children run its code
+
+
+def git_state() -> tuple[str | None, bool | None]:
+    """git_commit and git_dirty of REPO_ROOT: None without git, outside a checkout, or when REPO_ROOT lies inside
+    another repository's checkout."""
 
     def git(*a):
         try:
@@ -76,9 +78,16 @@ def versions(robot: Robot, files: dict[str, Path] | None = None) -> dict:
     commit = status = None
     if top is not None and Path(top).resolve() == REPO_ROOT:
         commit, status = git("rev-parse", "HEAD"), git("status", "--porcelain", "--untracked-files=no")
+    return commit, None if status is None else bool(status)
+
+
+def versions(robot: Robot, files: dict[str, Path] | None = None) -> dict:
+    """git_commit and git_dirty of REPO_ROOT (``git_state``, or ``GIT`` where a driver's server fixed them), and the
+    md5 of the three asset files by file name and of ``files`` by key."""
+    commit, dirty = GIT if GIT is not None else git_state()
     paths = {p.name: p for p in (Path(robot.model_path), robot.asset_dir / SLOTS_FILE, robot.asset_dir / SOMA_FILE)}
     paths.update(files or {})
-    return dict(git_commit=commit, git_dirty=None if status is None else bool(status),
+    return dict(git_commit=commit, git_dirty=dirty,
                 assets={k: hashlib.md5(Path(p).read_bytes()).hexdigest() for k, p in paths.items()})
 
 

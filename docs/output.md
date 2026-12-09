@@ -13,8 +13,8 @@
 | `stem` | the stem |
 | `info` | JSON: the [solver info](#solver-info), `qa` (the [QA record](#qa-record)), `versions` and the fields of the reader |
 
-`versions` holds `git_commit` and `git_dirty` of the checkout (null without git or outside a git checkout of its own)
-and `assets`: the md5 of the MJCF, `retarget_slots.npz`, `soma_targets.npz` and the other files the reader reads, by
+`versions` holds `git_commit` and `git_dirty` of the checkout (null without git or outside a git checkout of its own;
+for the clips of a driver, as they were when its fork server imported the code its children run) and `assets`: the md5 of the MJCF, `retarget_slots.npz`, `soma_targets.npz` and the other files the reader reads, by
 file name (`parc_targets.npz` for PARC); the SOMA rig of a SOMA BVH clip has the key `soma_rig`, whatever its file
 name.
 

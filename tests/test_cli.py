@@ -229,9 +229,9 @@ def stalled_clip(tmp_path, name: str, timeout: int):
 
 @pytest.mark.skipif(sys.platform != "linux", reason="the fork server runs on Linux")
 def test_the_fork_server_ends_kills_and_keeps_the_claims_of_its_children(tmp_path):
-    """A forked child ends itself at its timeout; a killed one is gone at once; each holds the lock of its own log
-    and of no other, so a clip's claim ends with its child."""
-    children = cli.Children("a3_ultra_t3d0", {**cli.CHILD_THREADS, **os.environ})
+    """A forked child ends itself at its timeout, and the driver's wait returns as soon as it has; a killed one is
+    gone at once; each holds the lock of its own log and of no other, so a clip's claim ends with its child."""
+    children = cli.Children("a3_ultra_t3d0", {**cli.CHILD_THREADS, **os.environ}, str(conftest.RIG))
     try:
         assert children.sock is not None
         argv_a, log_a = stalled_clip(tmp_path, "a", 1)
@@ -247,11 +247,9 @@ def test_the_fork_server_ends_kills_and_keeps_the_claims_of_its_children(tmp_pat
         log_c.close()
         assert isinstance(c, cli.Forked) and children.sock is not None
         assert children.poll(a) == -signal.SIGALRM
-        t0, rc = time.monotonic(), None
-        while rc is None and time.monotonic() - t0 < 60:
-            time.sleep(0.05)
-            rc = children.poll(c)
-        assert rc == -signal.SIGALRM
+        t0 = time.monotonic()
+        children.wait(60.0)   # c ends at its timeout of 1 s
+        assert time.monotonic() - t0 < 30 and children.poll(c) == -signal.SIGALRM
         assert children.poll(b) is None
         fh = cli.claim(tmp_path / "a.log")   # free once its child is gone, while b still runs
         assert fh is not None

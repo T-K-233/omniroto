@@ -32,8 +32,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `roto run` and `roto run_parc` fork their children from a server that has imported the solver and loaded the robot,
   start the clips longest first and share `--workers` cores among them: a clip long against the run gets the fewest
   threads that bring it under the run's expected time (`cli.allot`, by Amdahl's law), and the cores of finished
-  clips go to the clips still running (`ROTO_THREADS_FILE`, read at each SQP iteration). Outputs are unchanged to
-  the bit.
+  clips go to the clips still running (`ROTO_THREADS_FILE`, read at each SQP iteration). The server also loads the
+  SOMA rig and reads the git state of `versions` once, and reports a child's end at once (pidfd), when the driver
+  starts the next clip. Outputs are unchanged to the bit.
 - The engine runs the threads it is given (`ROTO_THREADS`) where `OMP_NUM_THREADS` is lower, and takes more between
   calls (`Engine.set_threads`). roto sets `GOMP_SPINCOUNT=30000` in place of `OMP_WAIT_POLICY=passive`: idle threads
   spin about 0.3 ms between loops, and a clip on 16 threads solves in 0.57 of the time. The loops of a step QP run

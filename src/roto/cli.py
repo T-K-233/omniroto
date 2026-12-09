@@ -79,14 +79,18 @@ def allot(frames: list[int], workers: int) -> list[int]:
     return counts(hi).tolist()
 
 
-def preload(robot: str) -> None:
-    """Import the solver and load ``robot`` with the tables of its model (``kin.per_model``), so a child forked after
-    this starts with them."""
+def preload(robot: str, rig: str | None = None) -> None:
+    """Import the solver and load ``robot`` with the tables of its model (``kin.per_model``), the SOMA rig ``rig``
+    (``soma.load_rig``) and the git state of the outputs' versions (``clip.GIT``: the children run the code imported
+    here), so a child forked after this starts with them."""
     from . import collision, kin
-    from .retarget import contacts, mesh, objects, qa, solver, warm  # noqa: F401
+    from .retarget import clip, contacts, mesh, objects, qa, solver, warm  # noqa: F401
     model = kin.load_model(load_robot(robot).model_path)
     collision.tree_pairs(model)
     qa.hull_points(model)
+    if rig:
+        soma.load_rig(rig)
+    clip.GIT = clip.git_state()
 
 
 def _child(argv: list[str], fd: int, threads: int, threads_file: str | None) -> None:
@@ -114,20 +118,25 @@ def _child(argv: list[str], fd: int, threads: int, threads_file: str | None) -> 
             os._exit(rc)
 
 
-def serve(fd: int, robot: str) -> None:
-    """The fork server of a driver (``Children``) on the socket ``fd``: ``preload(robot)``, then per request (JSON
-    argv, threads and thread file, with the child's log as the one passed file descriptor) fork a child (``_child``)
-    and answer its
-    pid; report each child's exit code (as subprocess gives it: minus the signal) when it ends. Ends when the driver
+def serve(fd: int, robot: str, rig: str = "") -> None:
+    """The fork server of a driver (``Children``) on the socket ``fd``: ``preload(robot, rig)``, then per request
+    (JSON argv, threads and thread file, with the child's log as the one passed file descriptor) fork a child
+    (``_child``) and answer its pid; report each child's exit code (as subprocess gives it: minus the signal) as soon
+    as it ends, which its pidfd tells (every 0.05 s by polling where the system has no pidfd). Ends when the driver
     closes the socket; children still running end at their own timeouts."""
     sock = socket.socket(fileno=fd)
     os.environ["ROTO_THREADS"] = "1"   # no OpenMP thread pool in the server: a forked child starts its own
-    preload(robot)
+    preload(robot, rig or None)
     sock.send(b'{"ready": true}')
-    alive = 0
+    waiting, polled = {}, set()   # pidfd -> pid of a child; the children without a pidfd
+
+    def ended(pid: int, status: int) -> None:
+        sock.send(json.dumps({"exit": pid, "rc": os.waitstatus_to_exitcode(status)}).encode())
+
     try:
         while True:
-            if select.select([sock], [], [], 0.05)[0]:
+            ready = select.select([sock, *waiting], [], [], 0.05 if polled else None)[0]
+            if sock in ready:
                 msg, fds, _, _ = socket.recv_fds(sock, 1 << 20, 1)
                 if not msg:
                     return
@@ -135,16 +144,25 @@ def serve(fd: int, robot: str) -> None:
                 pid = os.fork()
                 if pid == 0:
                     sock.close()
+                    for k in waiting:
+                        os.close(k)
                     _child(req["argv"], fds[0], req["threads"], req["threads_file"])
                 os.close(fds[0])
-                alive += 1
+                try:
+                    waiting[os.pidfd_open(pid)] = pid
+                except (AttributeError, OSError):   # no pidfd_open (before Linux 5.3)
+                    polled.add(pid)
                 sock.send(json.dumps({"started": pid}).encode())
-            while alive:
-                pid, status = os.waitpid(-1, os.WNOHANG)
-                if not pid:
-                    break
-                alive -= 1
-                sock.send(json.dumps({"exit": pid, "rc": os.waitstatus_to_exitcode(status)}).encode())
+            for k in ready:
+                if k is not sock:
+                    pid = waiting.pop(k)
+                    os.close(k)
+                    ended(*os.waitpid(pid, 0))
+            for pid in list(polled):
+                got, status = os.waitpid(pid, os.WNOHANG)
+                if got:
+                    polled.discard(pid)
+                    ended(got, status)
     except (BrokenPipeError, ConnectionResetError):   # the driver is gone
         return
 
@@ -159,17 +177,17 @@ class Children:
     """The child processes of a driver, each running ``roto`` with an argv: forked from a server that has imported
     the solver and loaded the robot (``serve``) where the platform and ``FORK_SERVER`` allow it and the server starts,
     else started with subprocess.Popen. A child's stdout and stderr are its clip's log, and it holds the log's lock.
-    The server, and a Popen child, get ``env``."""
+    The server, and a Popen child, get ``env``; the server preloads ``robot`` and the SOMA rig ``rig``."""
 
-    def __init__(self, robot: str, env: dict):
+    def __init__(self, robot: str, env: dict, rig: str | None = None):
         self.env, self.sock, self.server, self.exits = env, None, None, {}
         if not (FORK_SERVER and sys.platform == "linux"):
             return
         mine, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         try:
             self.server = subprocess.Popen(
-                [sys.executable, "-c", "import sys; from roto.cli import serve; serve(int(sys.argv[1]), sys.argv[2])",
-                 str(theirs.fileno()), robot], pass_fds=[theirs.fileno()], env=env, stdin=subprocess.DEVNULL)
+                [sys.executable, "-c", "import sys; from roto.cli import serve; serve(int(sys.argv[1]), *sys.argv[2:])",
+                 str(theirs.fileno()), robot, rig or ""], pass_fds=[theirs.fileno()], env=env, stdin=subprocess.DEVNULL)
             theirs.close()
             self.sock = mine
             if self._next(SERVER_START_S) != {"ready": True}:
@@ -220,6 +238,20 @@ class Children:
                                 env=env)
 
     LOST = "lost"   # ``poll`` of a forked child that has ended after its server was dropped: no exit code
+
+    def wait(self, timeout: float) -> None:
+        """Return once a forked child has ended (at once when one has and ``poll`` has not taken it), else after
+        ``timeout`` s; ``timeout`` s with Popen children, which tell nobody when they end."""
+        if self.exits:
+            return
+        if self.sock is None:
+            time.sleep(timeout)
+            return
+        try:
+            if select.select([self.sock], [], [], timeout)[0]:
+                self._next(0.0)
+        except OSError as e:
+            self._drop(e)
 
     def poll(self, child) -> int | str | None:
         """The exit code of ``child`` (minus the signal that ended it), None while it runs, or LOST."""
@@ -312,7 +344,7 @@ class Job(NamedTuple):
 
 
 def drive(jobs: list[Job], scale: float, noun: str, kind: str, out: Path, workers: int, force: bool,
-          robot: str) -> int:
+          robot: str, rig: str | None = None) -> int:
     """Solve the ``jobs`` whose output does not exist (all with ``force``), each in its own child process, at most
     ``workers`` at once, so a native crash or a timeout loses only that clip; return the count of failed clips and
     missing inputs. A clip's timeout is max(TIMEOUT_MIN_S, TIMEOUT_S_PER_FRAME x frames), frames = ``clip_frames`` at
@@ -325,8 +357,9 @@ def drive(jobs: list[Job], scale: float, noun: str, kind: str, out: Path, worker
     threads of the running children stay within ``workers``. Once every clip has started, the cores that clips free
     go to the clips still running, the longest running first (up to MAX_CLIP_THREADS each), through each child's
     thread file (``roto.threads``). Where the environment sets ROTO_THREADS, every child runs that many and keeps
-    them. The children fork from a server that has loaded the robot (``Children``); the server, and so every child,
-    gets the environment with ``CHILD_THREADS`` for the variables it does not set."""
+    them. The children fork from a server that has loaded the robot and the SOMA rig ``rig`` (``Children``); the
+    server, and so every child, gets the environment with ``CHILD_THREADS`` for the variables it does not set. The
+    driver starts the next clip as soon as a child ends."""
     (out / "logs").mkdir(parents=True, exist_ok=True)
     summary = out / "summary.jsonl"
     todo = [(j, clip_frames(j.source, scale)) for j in jobs if force or not j.dst.exists()]
@@ -337,7 +370,7 @@ def drive(jobs: list[Job], scale: float, noun: str, kind: str, out: Path, worker
     total_frames, n_jobs = sum(f for _, f in todo), len(todo)
     print(f"{len(jobs)} {noun}, {len(jobs) - n_jobs} done already, {n_jobs} to run ({total_frames} frames), "
           f"{workers} workers", flush=True)
-    children = Children(robot, {**CHILD_THREADS, **os.environ}) if n_jobs else None
+    children = Children(robot, {**CHILD_THREADS, **os.environ}, rig) if n_jobs else None
     files = None if fixed.isdigit() or not n_jobs else tempfile.mkdtemp(prefix="roto-threads-")
     running, done, failed, frames_done, t_start, busy = {}, 0, 0, 0, time.monotonic(), 0
     serial = iter(range(n_jobs))   # thread file names
@@ -369,7 +402,7 @@ def drive(jobs: list[Job], scale: float, noun: str, kind: str, out: Path, worker
             busy += n
         if files is not None and not pending and busy < workers:
             busy += spread(running, workers - busy)
-        time.sleep(0.1)
+        children.wait(0.1 if children.sock is None else 1.0)   # the timeouts are checked at least once a second
         for p in list(running):
             stem, dst, frames, log, fh, t0, limit, n, tf = running[p]
             rc = children.poll(p)
@@ -451,7 +484,7 @@ def run(args: argparse.Namespace) -> int:
         date, key = s.split("__", 1)
         bvh, dst = Path(args.bvh_root) / date / f"{key}.bvh", out / date / f"{key}.npz"
         jobs.append(Job(s, bvh, dst, ["one", str(bvh), str(dst), "--soma-rig", str(args.soma_rig)]))
-    return drive(jobs, scale, "stems", "bvh", out, args.workers, args.force, args.robot)
+    return drive(jobs, scale, "stems", "bvh", out, args.workers, args.force, args.robot, str(args.soma_rig))
 
 
 def run_parc(args: argparse.Namespace) -> int:
