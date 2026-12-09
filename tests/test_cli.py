@@ -182,14 +182,26 @@ def test_a_child_ends_itself_at_its_timeout(tmp_path):
 
 
 def test_a_clip_gets_threads_only_when_it_is_longer_than_its_share_of_the_cores():
+    """``allot``: one thread per clip in a long run; a clip over its share of the cores gets more, a longer clip never
+    fewer than a shorter one, the clips of several threads fit in the cores together, and the run (its longest clip
+    or its core time over the cores) takes no longer than with one thread per clip."""
     assert cli.allot([100] * 1000, 64) == [1] * 1000                     # a long run: one clip per core
-    assert cli.allot([300, 100, 100], 10) == [6, 2, 2]                   # fewer clips than cores: by length
-    assert cli.allot([10_000, 10], 64) == [cli.MAX_CLIP_THREADS, 1]      # at most MAX_CLIP_THREADS
-    assert cli.allot([50, 50], 3) == [1, 1] and cli.allot([0, 0], 8) == [1, 1] and cli.allot([7], 1) == [1]
-    for frames, workers in (([5, 900, 40, 3, 300], 12), ([1] * 7, 4), ([1000, 1], 100)):
-        n = cli.allot(frames, workers)
-        assert all(1 <= k <= min(cli.MAX_CLIP_THREADS, workers) for k in n)
-        assert sum(n) <= workers + len(frames)   # whole shares, and one thread for a clip under its share
+    assert cli.allot([0, 0], 8) == [1, 1] and cli.allot([7], 1) == [1] and cli.allot([50, 50], 3) == [1, 1]
+    assert cli.allot([10_000, 10], 64) == [cli.MAX_CLIP_THREADS, 1]      # past 1 / SERIAL shares: the most
+    assert cli.allot([300, 100, 100], 10) == [8, 1, 1]
+    rng = np.random.default_rng(0)
+    for _ in range(50):
+        frames, workers = rng.integers(1, 3000, size=int(rng.integers(1, 40))).tolist(), int(rng.integers(1, 130))
+        k = np.array(cli.allot(frames, workers))
+        f = np.array(frames, dtype=float)
+        assert ((1 <= k) & (k <= min(cli.MAX_CLIP_THREADS, workers))).all()
+        assert (k[f <= f.sum() / workers] == 1).all()                    # under its share: one thread
+        o = np.argsort(f, kind="stable")
+        assert (np.diff(k[o]) >= 0).all()                                # longer clips, as many threads or more
+        core = f * (1 + cli.SERIAL * (k - 1))                           # a clip's time on k threads, times k
+        span = max((core / k).max(), core.sum() / workers)
+        assert span <= max(f.max(), f.sum() / workers) * (1 + 1e-9)      # no longer than one thread per clip
+        assert k[k > 1].sum() <= workers                                 # the clips of several threads together
 
 
 def test_freed_cores_go_to_the_longest_running_clips_in_turn(tmp_path):

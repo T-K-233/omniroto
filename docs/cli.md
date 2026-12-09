@@ -58,9 +58,11 @@ The server, and so every child, gets `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS` a
 environment does not set them.
 
 `--workers N` is both the most children at once and the cores they share. The clips start longest first. A clip
-gets one thread, or, when it is longer than its share of the run (all frames over N), as many threads as it holds
-shares, at most 16; the threads of the running children stay within N. So a long run solves one clip per core, the
-most clips per hour, and a run of fewer clips than cores spreads the cores over them. Once every clip has started,
+gets one thread, or, when it is long against the run, the fewest threads that bring it under the run's expected
+time, at most 16 (`cli.allot`: a clip's time taken as its frames, and on k threads as 1 + 0.3 (k - 1) of that over
+k); the clips of several threads fit in N together, and the threads of the running children stay within N. So a
+long run solves one clip per core, the most clips per hour, and a run with a few long clips spreads the cores over
+them. Once every clip has started,
 each core a finished clip frees goes to the clips still running, the longest running first: a clip reads its thread
 count (`ROTO_THREADS_FILE`) at each SQP iteration. The thread count changes no bit of a solution. Where the
 environment sets `ROTO_THREADS`, every child runs that many threads and keeps them.

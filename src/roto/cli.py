@@ -46,17 +46,37 @@ TIMEOUT_MIN_S = 5400.0   # s
 # the OpenMP and BLAS threads of a driver's child where the environment does not set them: one clip per core
 CHILD_THREADS = {"OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"}
 MAX_CLIP_THREADS = 16   # the most threads a driver gives one clip: past them a clip gains little
+SERIAL = 0.3            # the share of a clip's time that more threads do not shorten (``allot``)
 FORK_SERVER = True      # a driver forks its children from a preloaded server (``Children``) where the platform has one
 SERVER_START_S = 600.0  # s, the longest wait for the fork server to load the robot
 
 
 def allot(frames: list[int], workers: int) -> list[int]:
-    """Threads of each clip of a driver on ``workers`` cores: 1, or for a clip longer than its share of the run (all
-    frames over ``workers``) the shares it holds, at most MAX_CLIP_THREADS and ``workers``. A long run keeps one thread
-    per clip; a run of fewer clips than cores spreads the cores over its long clips. The threads change no bit of a
-    solution."""
-    share = sum(frames) / workers
-    return [max(1, min(MAX_CLIP_THREADS, workers, int(f / share))) if share > 0 else 1 for f in frames]
+    """Threads of each clip of a driver on ``workers`` cores, a clip's time on one thread taken as its frames and on k
+    threads as 1 + SERIAL (k - 1) of that over k (Amdahl's law): for the least target time at which the core time
+    (each clip its time on k threads times k) fits in ``workers`` times the target and the clips of more than one
+    thread, which start first, fit in the cores together, each clip gets the fewest threads that bring it under the
+    target, at most MAX_CLIP_THREADS and ``workers`` (the most for a clip that no count brings under). A long run
+    keeps one thread per clip, which loses nothing to Amdahl; a run of few clips spreads the cores over its long
+    clips. The threads change no bit of a solution."""
+    f = np.asarray(frames, dtype=float)
+    most = min(MAX_CLIP_THREADS, workers)
+
+    def counts(target: float) -> np.ndarray:
+        room = target - SERIAL * f   # f (1 - SERIAL) / k + SERIAL f <= target
+        with np.errstate(divide="ignore", invalid="ignore"):
+            k = np.where(room > 0, np.ceil(f * (1 - SERIAL) / room), most)
+        return np.clip(np.where(f <= target, 1, k), 1, most).astype(int)
+
+    lo, hi = 0.0, max(float(f.sum()), 1.0)   # at hi every clip has one thread and the core time fits
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        k = counts(mid)
+        if (f * (1 + SERIAL * (k - 1))).sum() <= workers * mid and k[k > 1].sum() <= workers:
+            hi = mid
+        else:
+            lo = mid
+    return counts(hi).tolist()
 
 
 def preload(robot: str) -> None:
