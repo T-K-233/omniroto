@@ -571,14 +571,15 @@ class Engine {
     }
   }
 
-  // The stages of the last assemble, for Python: per frame a dict of the fields of ocp.Stage and solver.RowIds.
-  nb::list stages() {
+  // The stages of the last assemble, for Python: per frame a dict of the fields of ocp.Stage and solver.RowIds; soc:
+  // those of the last second-order correction (correct).
+  nb::list stages(bool soc) {
     nb::list out;
     const size_t n = size_t(nv_);
     auto rows = [&](const RowMat &C) { return arr(C.data(), {size_t(C.rows()), n}); };
     auto vecd = [&](const VectorXd &v) { return arr(v.data(), {size_t(v.size())}); };
     for (long t = 0; t < T_; t++) {
-      const Stage &s = lin_[size_t(t)];
+      const Stage &s = (soc ? soc_ : lin_)[size_t(t)];
       nb::dict d;
       const long ns = s.Ws.rows(), nh = s.Wh.rows();
       RowMat H = s.H.selfadjointView<Eigen::Lower>(), Cg(ns + nh + s.Cx.rows(), nv_);
@@ -1393,7 +1394,8 @@ class Engine {
   }
 
   // Solver._pass: the terms of the poses q (T, nq) and, with Jacobians, the stages lin_ of the step QP at the trust
-  // region delta and the second differences c_; collision queries stop at the cutoff.
+  // region delta and the second differences c_; collision queries stop at the cutoff. A pass without Jacobians (a
+  // trial, or the terms of a pose) leaves c_ to the iterate: the step QPs of its iteration read it after the trials.
   Terms run_pass(const double *q, bool jac, double delta, double cutoff) {
     const long T = T_, nq = m_->nq, nv = nv_;
     const size_t nh = hinge_q_.size();
@@ -1402,9 +1404,10 @@ class Engine {
     // second differences, joint, tendon and velocity ranges
     RowMat v(std::max(T - 1, 0L), nv);
     for (long t = 0; t + 1 < T; t++) mj_differentiatePos(m_, v.row(t).data(), 1.0, q + t * nq, q + (t + 1) * nq);
-    c_.setZero(T, nv);
-    for (long t = 1; t + 1 < T; t++) c_.row(t) = v.row(t) - v.row(t - 1);
-    for (long t = 0; t < T; t++) tm.smooth += 0.5 * lam_.dot(c_.row(t).transpose().cwiseAbs2());
+    RowMat c = RowMat::Zero(T, nv);
+    for (long t = 1; t + 1 < T; t++) c.row(t) = v.row(t) - v.row(t - 1);
+    for (long t = 0; t < T; t++) tm.smooth += 0.5 * lam_.dot(c.row(t).transpose().cwiseAbs2());
+    if (jac) c_ = std::move(c);
     auto over = [](double e, double &sum, double &mx) {
       if (e > 0.0) sum += e, mx = std::max(mx, e);
     };
@@ -2048,7 +2051,7 @@ void bind_engine(nb::module_ &m) {
       .def("add_missed", &Engine::add_missed)
       .def("add_trial_rows", &Engine::add_trial_rows)
       .def("correct", &Engine::correct)
-      .def("stages", &Engine::stages)
+      .def("stages", &Engine::stages, nb::arg("soc") = false)
       .def("second_differences", &Engine::second_differences)
       .def("frame_solve", &Engine::frame_solve)
       .def("frame_merit", &Engine::frame_merit)

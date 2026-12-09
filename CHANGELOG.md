@@ -25,17 +25,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - The step QPs are solved by roto's own interior-point method on the block-pentadiagonal Hessian of the steps
   (`cpp/qp.hpp`, on Eigen and roto's dense kernels `cpp/dense.hpp`), factored from both ends of the clip, an
   iteration in three passes over the frames; HPIPM and BLASFEO are no longer built or linked.
-  This changes every output in its last digits: over the 21 study clips the merit differs by at most 1e-3 relative
-  (1.2e-4 without the interaction mesh), and the hard constraints hold to the same 1e-6.
+  This changes every output in its last digits: over the 21 study clips the merit differs by at most 9.6e-4 relative
+  (3.2e-6 without the interaction mesh) with the same stops, and the hard constraints hold to the same 1e-6.
 - `collision.CollisionPairs.query` returns the gradients of its distances and takes no earlier query or pair
   selection; `kin` holds no Jacobians (the engine computes them).
 - `roto run` and `roto run_parc` fork their children from a server that has imported the solver and loaded the robot,
-  start the clips longest first and share `--workers` cores among them: a clip longer than its share of the run gets
-  more threads, and the cores of finished clips go to the clips still running (`ROTO_THREADS_FILE`, read at each SQP
-  iteration). Outputs are unchanged to the bit.
+  start the clips longest first and share `--workers` cores among them: a clip long against the run gets the fewest
+  threads that bring it under the run's expected time (`cli.allot`, by Amdahl's law), and the cores of finished
+  clips go to the clips still running (`ROTO_THREADS_FILE`, read at each SQP iteration). Outputs are unchanged to
+  the bit.
 - The engine runs the threads it is given (`ROTO_THREADS`) where `OMP_NUM_THREADS` is lower, and takes more between
   calls (`Engine.set_threads`). roto sets `GOMP_SPINCOUNT=30000` in place of `OMP_WAIT_POLICY=passive`: idle threads
-  spin about 0.3 ms between loops, and a clip on 16 threads solves in 0.57 of the time.
+  spin about 0.3 ms between loops, and a clip on 16 threads solves in 0.57 of the time. The loops of a step QP run
+  on one thread per 64 frames.
 - `collision.tree_pairs` and `retarget.qa.hull_points` are computed once per model object (`kin.per_model`), with
   read-only arrays.
 

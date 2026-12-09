@@ -11,7 +11,7 @@ import conftest
 import roto
 from roto import _core, ground, ocp
 from roto.hull import Hull, closest_on_triangles
-from roto.retarget import SqpConfig, objects
+from roto.retarget import SqpConfig, objects, warm
 from roto.retarget import solver as solver_mod
 from roto.retarget.solver import Solver
 from test_ocp import _dense_reference, _random_problem
@@ -95,6 +95,35 @@ def test_a_solve_whose_threads_change_between_iterations_gives_the_same_bits(tmp
     q, info = Solver(prob, cfg).solve()
     assert len(set(seen)) > 2, seen
     assert np.array_equal(q, q1) and info["iterations"] == info1["iterations"] and info["final"] == info1["final"]
+
+
+def test_the_trials_and_the_correction_of_an_iteration_leave_its_step_qp(tmp_path):
+    """The trials of an iteration and its second-order correction evaluate other poses, while the QPs solved after
+    them in the iteration (at a halved trust region, with the ground rows a trial missed, or the correction) are those
+    of the iterate: its second differences and its step keep their bits, and the correction's QP is ``ocp.solve_step``
+    of the correction's stages with the iterate's second differences. (A trial once overwrote the iterate's second
+    differences, so every QP after a rejected trial smoothed towards the trial: on BONES-SEED 20% more iterations,
+    and 13 trust-region collapses in 512 clips against main's 1.)"""
+    sv = Solver(conftest.fixture_problem(tmp_path, conftest.robot()), SqpConfig())
+    q = sv.restore_ground(warm.sequential_warm_start(sv)[0])
+    delta = solver_mod.DELTA_MAX
+    sv.linearise(q, delta)
+    c = sv.engine.second_differences()
+    step = sv.step(delta)
+    assert step.status == 0 and np.abs(c).max() > 0
+    tr = sv._trial(q, 3.0 * step.dq, 1.0)
+    sv._trial(q, step.dq, 0.5)
+    sv.evaluate(tr.q)
+    sv.engine.correct(tr.q_step, tr.step, np.arange(0, len(q), 3, dtype=np.int64))
+    assert np.array_equal(sv.engine.second_differences(), c)
+    again = sv.step(delta)
+    assert np.array_equal(again.dq, step.dq) and again.pred == step.pred and again.iters == step.iters
+    corr = sv.step(delta, soc=True)
+    names = {"sample", "pair", "hull", "covered"}
+    stages = [ocp.Stage(**{k: v for k, v in s.items() if k not in names}) for s in sv.engine.stages(soc=True)]
+    ref = ocp.solve_step(ocp.OcpProblem(stages=stages, c=c, lam=sv.lam, hinge_dof=sv.hinge_dof, delta=delta))
+    assert corr.status == ref.status == 0
+    assert np.abs(corr.dq - ref.dq).max() <= 1e-6 and abs(corr.pred - ref.pred) <= 1e-6 * max(1.0, abs(ref.pred))
 
 
 @pytest.mark.parametrize("seed", SEEDS)
