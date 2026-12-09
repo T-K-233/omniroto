@@ -245,7 +245,10 @@ class BandQp {
       sec[k] += now - clock, clock = now;
     };
     // ---- the cost: P (block-pentadiagonal: PD, PE and the diagonal blocks lam two frames apart) and q
-    const int nt = T >= 16 ? std::max(threads, 1) : 1;   // the threads of the loops over the frames
+    // the threads of the loops over the frames: one per 64 frames (two at least; the factor runs from both ends). A
+    // loop over the frames of a step QP takes microseconds per frame, and a larger team, which spans more of the
+    // caches the frames' blocks lie in, made the QP of a 321-frame clip 1.8x as slow on 32 threads as on 4.
+    const int nt = T >= 16 ? std::max(2, std::min(threads, T / 64)) : 1;
     const bool smooth = lam && T > 2;
     PD_.resize(size_t(T)), PE_.resize(size_t(std::max(T - 1, 0))), pe_dense_.assign(size_t(T), 0);
     VectorXd q(N), b = VectorXd::Zero(m), w(nS);

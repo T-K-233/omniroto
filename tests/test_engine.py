@@ -44,9 +44,10 @@ def test_the_step_qp_is_the_dense_minimiser_at_every_clip_length(T):
 @pytest.mark.parametrize("seed", SEEDS)
 def test_the_step_qp_does_not_depend_on_the_thread_count(seed):
     """A QP with active boxes, velocity rows, hard rows and L1 rows gives the same bits and the same iteration count
-    on any number of threads: every sum over the frames is taken in the order of the frames."""
+    on any number of threads: every sum over the frames is taken in the order of the frames. The loops of a QP take
+    one thread per 64 frames, so the longer clips (256 frames and more) run them on up to 8."""
     rng = np.random.default_rng(seed)
-    prob = _random_problem(T=int(rng.integers(16, 60)), nv=5, seed=seed)
+    prob = _random_problem(T=int(rng.integers(16, 60) if seed % 2 else rng.integers(256, 520)), nv=5, seed=seed)
     for st in prob.stages:
         st.C_ground, st.l_ground = rng.normal(size=(2, prob.nv)), -rng.uniform(0.0, 0.05, size=2)
         st.C_coll, st.l_coll, st.w_coll = rng.normal(size=(3, prob.nv)), rng.normal(size=3) * 0.05, np.full(3, 50.0)
