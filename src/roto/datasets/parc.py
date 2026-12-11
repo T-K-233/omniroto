@@ -180,8 +180,8 @@ _ZERO_POINTS = character_points(ParcMotion(np.zeros((1, 3)), np.array([[0.0, 0.0
                                            timing.OUTPUT_FPS))[0][0]
 
 
-def character_source(motion: ParcMotion, parc: dict, scale: float) -> Source:
-    R, p = timing.resample(*body_poses(motion), timing.source_frames(len(motion.root_pos), motion.fps, scale))
+def character_source(motion: ParcMotion, parc: dict, scale: float, out_fps: float = timing.OUTPUT_FPS) -> Source:
+    R, p = timing.resample(*body_poses(motion), timing.source_frames(len(motion.root_pos), motion.fps, scale, out_fps))
     b = np.array([_BODY_NAMES.index(str(n)) for n in parc["character_body_names"]])
     f = np.array([_BODY_NAMES.index(n) for n in FEET])
     box = np.array([par for n, k, par in CHAR_GEOMS if n in FEET and k == "box"])
@@ -190,7 +190,7 @@ def character_source(motion: ParcMotion, parc: dict, scale: float) -> Source:
     def ride(body, pts):
         return np.einsum("tkab,kb->tka", R[:, body], pts) + p[:, body]
 
-    return Source(fps=timing.OUTPUT_FPS, targets=ride(b, parc["character_local_pos"]) * scale,
+    return Source(fps=out_fps, targets=ride(b, parc["character_local_pos"]) * scale,
                   normal_targets=np.einsum("tkab,kb->tka", R[:, b], parc["bind_world_normals"]),
                   toe=ride(f, toe) * scale, heel=p[:, f] * scale)
 
@@ -361,20 +361,20 @@ class ParcClip:
         return ground.boxes_of_corners(self.terrain)
 
 
-def parc_clip(path: str | Path, robot: Robot) -> ParcClip:
+def parc_clip(path: str | Path, robot: Robot, out_fps: float = timing.OUTPUT_FPS) -> ParcClip:
     if robot.parc is None:
         raise ValueError(f"{robot.asset_dir}: no {PARC_FILE}; tools/bind_robot.py binds the robot to PARC's character")
     motion, terrain_source = load_motion(path)
     s = float(robot.parc["height_scale"])
-    src = character_source(motion, robot.parc, s)
+    src = character_source(motion, robot.parc, s, out_fps)
     terrain = np.array([b * s for b in terrain_boxes(motion.hf, motion.min_point, motion.dx, TERRAIN_DEPTH)])
     depth = -float(ground.distance(ground.boxes_of_corners(terrain), src.targets).min()) / s
     return ParcClip(source=src, terrain=terrain, scale=s, depth_max=max(depth, 0.0), motion=motion,
                     terrain_source=terrain_source)
 
 
-def load_clip(clip_file: str | Path, robot: Robot) -> Clip:
-    clip = parc_clip(clip_file, robot)
+def load_clip(clip_file: str | Path, robot: Robot, out_fps: float = timing.OUTPUT_FPS) -> Clip:
+    clip = parc_clip(clip_file, robot, out_fps)
     m, s = clip.motion, clip.scale
 
     def arrays(info: dict) -> dict:

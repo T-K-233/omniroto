@@ -5,11 +5,11 @@ checkout with `uv run`, for example `uv run roto one CLIP.bvh OUT.npz` ([install
 
 ```
 roto prepare --bones-seed BONES_SEED_DIR [--soma-x DIR] [--soma-rig RIG]
-roto one CLIP.bvh OUT.npz [--stem STEM] [--summary FILE] [--robot ROBOT] [--soma-rig RIG] [--timeout S]
-roto run --stems STEMS.txt --bvh-root BVH_ROOT --out OUT --workers N [--robot ROBOT] [--soma-rig RIG] [--force]
-         [--limit N]
-roto parc CLIP.pkl OUT.npz [--stem STEM] [--summary FILE] [--robot ROBOT] [--timeout S]
-roto run_parc --release RELEASE --out OUT --workers N [--robot ROBOT] [--force] [--limit N]
+roto one CLIP.bvh OUT.npz [--stem STEM] [--summary FILE] [--robot ROBOT] [--soma-rig RIG] [--fps F] [--timeout S]
+roto run --stems STEMS.txt --bvh-root BVH_ROOT --out OUT --workers N [--robot ROBOT] [--soma-rig RIG] [--fps F]
+         [--force] [--limit N]
+roto parc CLIP.pkl OUT.npz [--stem STEM] [--summary FILE] [--robot ROBOT] [--fps F] [--timeout S]
+roto run_parc --release RELEASE --out OUT --workers N [--robot ROBOT] [--fps F] [--force] [--limit N]
 ```
 
 | command | does |
@@ -34,6 +34,7 @@ clip with objects ([omniroto.md](omniroto.md#command-line)).
   installed py-soma-x.
 - `--stem STEM`: the clip name in its output and summary line. Default: the input name without `.bvh` or `.pkl`.
 - `--summary FILE`: append the summary line of the clip to FILE ([output.md](output.md#summary-lines)).
+- `--fps F`: the output frame rate ([formulation.md](formulation.md#sources)). Default 30.
 - `--timeout S` (`one`, `parc`): end the process with SIGALRM after S seconds.
 - `--force` (`run`, `run_parc`): solve clips whose output exists. `--limit N`: the first N clips.
 - `roto --version`: print the version.

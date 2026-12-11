@@ -15,6 +15,7 @@ import pytest
 import conftest
 import roto
 from roto import cli
+from roto.datasets import soma
 from roto.retarget import ROBOTS, clip
 from roto.retarget.problem import REPO_ROOT
 
@@ -42,6 +43,18 @@ def test_run_one_clip_and_resume(tmp_path, model):
     out = subprocess.run(cmd, capture_output=True, text=True).stdout
     assert "1 done already, 2 to run" in out
     assert len((tmp_path / "out" / "summary.jsonl").read_text().splitlines()) == 5
+
+
+def test_fps_sets_the_output_frame_rate(tmp_path, capsys):
+    bvh = conftest.write_fixture_bvh(tmp_path / "clip.bvh")
+    argv = ["one", str(bvh), str(tmp_path / "clip.npz"), "--soma-rig", str(conftest.RIG), "--fps"]
+    with pytest.raises(SystemExit) as e:
+        cli.main(argv + ["0"])
+    assert e.value.code == 2 and "0 is not above 0" in capsys.readouterr().err
+    cli.main(argv + ["50"])
+    z = np.load(tmp_path / "clip.npz")
+    s = float(soma.bound_rig(conftest.robot(), conftest.RIG)["smpl_scale"])
+    assert float(z["fps"]) == 50.0 and len(z["qpos"]) == int(np.floor(159 / 120 * 50 * np.sqrt(s) + 1e-9)) + 1
 
 
 def test_a_missing_input_path_exits_with_code_2(tmp_path, capsys):

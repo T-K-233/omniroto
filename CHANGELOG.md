@@ -5,6 +5,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- `--fps` of `roto` and `roto-omni`, and `out_fps` of `timing.source_frames` and the readers, set the output frame
+  rate. The default stays 30 fps.
+
 ## [0.2.0] - 2026-12-09
 
 ### Added

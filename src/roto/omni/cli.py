@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from ..cli import rate
 from ..datasets import soma, timing
 from ..retarget import clip as core_clip
 from ..retarget.config import SqpConfig
@@ -54,14 +55,14 @@ def load(args, robot):
         path, key = args.meshes.rsplit(":", 1)
         meshes = json.loads(Path(path).read_text())[key]
     return body19.load_clip(args.input, robot, args.rig, args.start, args.end, meshes,
-                            None if not args.kinds else tuple(args.kinds.split(",")))
+                            None if not args.kinds else tuple(args.kinds.split(",")), args.fps)
 
 
 def run(args) -> None:
     cfg, use_objects = config(args.variant, args.set)
     robot = load_robot(args.robot)
     t0 = time.perf_counter()
-    full = soma.load_clip(args.input, robot, args.rig) if args.kind == "soma" else load(args, robot)
+    full = soma.load_clip(args.input, robot, args.rig, args.fps) if args.kind == "soma" else load(args, robot)
     clip = full if use_objects or args.kind == "soma" else body19.without_objects(full)
     out = Path(args.out) / (args.name or args.variant)
     out.mkdir(parents=True, exist_ok=True)
@@ -109,13 +110,13 @@ def export(args) -> None:
         data = {k: z[k] for k in z.files}
     lo, hi = clip.info["window"]
     s, fps = clip.info["scale"], float(data["fps"])
-    tau = timing.source_frames(hi - lo, fps, s)
+    tau = timing.source_frames(hi - lo, fps, s, args.fps)
     rot = Rotation.from_quat(data["quat"][lo:hi].reshape(-1, 4)[:, [1, 2, 3, 0]]).as_matrix().reshape(hi - lo, 19, 3, 3)
     rot, pos = timing.resample(rot, data["pos"][lo:hi].astype(np.float64), tau)
     down = np.array([0.0, 0.0, clip.info["source_floor"]["z0"]])
     quat = Rotation.from_matrix(rot.reshape(-1, 3, 3)).as_quat()[:, [3, 0, 1, 2]].reshape(len(tau), 19, 4)
     rest = s * data["rest"].astype(np.float64)
-    np.savez_compressed(args.out, fps=30.0, stem=clip.name, bodies=np.asarray(body19.BODIES), pos=s * (pos - down),
+    np.savez_compressed(args.out, fps=args.fps, stem=clip.name, bodies=np.asarray(body19.BODIES), pos=s * (pos - down),
                         quat=quat, rest=rest, scale=s, human_height=float(rest[:, 2].max()),
                         skin=clip.source.targets, **clip.arrays({}))
 
@@ -128,6 +129,8 @@ def main(argv: list[str] | None = None) -> None:
     common.add_argument("--rig", default=str(soma.RIG))
     common.add_argument("--start", type=float, default=0.0)
     common.add_argument("--end", type=float)
+    common.add_argument("--fps", type=rate, default=timing.OUTPUT_FPS, metavar="F",
+                        help="output frame rate (default: 30)")
     common.add_argument("--meshes", help="FILE.json:KEY, the object type -> OBJ map of body19 clips")
     common.add_argument("--kinds", help="comma-separated object types to keep (default: every type with a mesh)")
     p = sub.add_parser("run", parents=[common], help="solve one clip")

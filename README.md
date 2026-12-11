@@ -135,7 +135,7 @@ Each solved clip is one npz:
 | field | content |
 |---|---|
 | `qpos` | float32 (T, nq): root position, root quaternion (w, x, y, z), the hinges in model order |
-| `fps` | 30.0 |
+| `fps` | the output frame rate: 30.0, or the value of `--fps` |
 | `joint_names` | the model joints, the free root joint first |
 | `stem` | the clip name |
 | `info` | JSON: the solver info, the QA record `qa`, and `versions` (git commit, md5 of the robot asset files and the SOMA rig) |

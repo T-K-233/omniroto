@@ -212,8 +212,9 @@ The [API reference](api.rst) defines each setting; solver internals are module c
 - Time, one rule for every source (`timing.py`): a robot at the scale s (info `scale`, its length over the human's)
   plays the clip with its durations times sqrt(s), dynamic similarity at a constant Froude number. Speeds scale by
   sqrt(s), joint angular speeds by 1 / sqrt(s), and accelerations stay, so the robot falls at g in flight. Output
-  frame k at 30 fps is the source at time k / (30 sqrt(s)), its rotations by slerp and its positions linearly: a clip
-  of T frames at 30 fps gives floor((T - 1) sqrt(s)) + 1 frames. Everything the reader derives, the floor estimate
+  frame k at the output rate f is the source at time k / (f sqrt(s)), its rotations by slerp and its positions
+  linearly: a clip of duration D gives floor(D f sqrt(s)) + 1 frames. f is 30 fps unless set (`--fps` of the
+  commands, `out_fps` of `timing.source_frames` and the readers). Everything the reader derives, the floor estimate
   included, comes from the source at these times.
 - SOMA BVH (`soma.py`): s is `smpl_scale`, the robot height over the height of the SOMA T-pose. The BVH local
   rotations and the Hips translation at the source time of each output frame pose the SOMA rig. Linear blend skinning
