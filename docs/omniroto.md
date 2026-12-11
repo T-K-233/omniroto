@@ -59,10 +59,10 @@ of gap rows. `omni.solve_clip` solves an `ObjectClip` and writes the npz of roto
 
 ```
 roto-omni run body19 CLIP.npz OUT --meshes MESHES.json:KEY [--start S] [--end S] [--kinds A,B] [--variant V]
-              [--set NAME=VALUE] [--name DIR] [--robot ROBOT] [--rig RIG]
-roto-omni run soma CLIP.bvh OUT [--variant V] [--set NAME=VALUE] [--name DIR] [--robot ROBOT] [--rig RIG]
-roto-omni measure CLIP.npz QPOS OUT.json --meshes MESHES.json:KEY [--start S] [--end S] [--kinds A,B]
-roto-omni export CLIP.npz OUT.npz --meshes MESHES.json:KEY [--start S] [--end S] [--kinds A,B]
+              [--set NAME=VALUE] [--name DIR] [--robot ROBOT] [--rig RIG] [--fps F]
+roto-omni run soma CLIP.bvh OUT [--variant V] [--set NAME=VALUE] [--name DIR] [--robot ROBOT] [--rig RIG] [--fps F]
+roto-omni measure CLIP.npz QPOS OUT.json --meshes MESHES.json:KEY [--start S] [--end S] [--kinds A,B] [--fps F]
+roto-omni export CLIP.npz OUT.npz --meshes MESHES.json:KEY [--start S] [--end S] [--kinds A,B] [--fps F]
 ```
 
 | command | does |
@@ -72,7 +72,8 @@ roto-omni export CLIP.npz OUT.npz --meshes MESHES.json:KEY [--start S] [--end S]
 | `export` | writes the clip as roto scales it: the 19 body poses, the skin points and the objects, for other retargeters |
 
 `--start` and `--end` cut a window in seconds. `--meshes FILE.json:KEY` maps each object type to an OBJ file;
-`--kinds` keeps only some types. `--set` overrides one setting of the variant. The default robot is `unitree_g1`.
+`--kinds` keeps only some types. `--set` overrides one setting of the variant. `--fps` sets the output frame rate
+(default 30). `measure` takes the rate of the qpos. The default robot is `unitree_g1`.
 
 | variant | settings |
 |---|---|

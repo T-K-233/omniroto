@@ -260,7 +260,7 @@ def test_a_terrain_is_the_ground_of_its_problem(tmp_path):
 
 def test_roto_parc_writes_the_terrain(tmp_path, monkeypatch, model):
     clip = fixture_terrain_clip(parc.character_source(step_up(4, 0, 0.0, 0.0), robot().parc, 1.0))
-    monkeypatch.setattr(parc, "parc_clip", lambda path, rob: clip)
+    monkeypatch.setattr(parc, "parc_clip", lambda path, rob, fps: clip)
     (tmp_path / "clip.pkl").write_bytes(b"")
     cli.main(["parc", str(tmp_path / "clip.pkl"), str(tmp_path / "out.npz")])
     z = np.load(tmp_path / "out.npz")

@@ -4,8 +4,8 @@ from scipy.spatial.transform import Rotation, Slerp
 OUTPUT_FPS = 30.0
 
 
-def source_frames(n: int, fps: float, scale: float) -> np.ndarray:
-    r = np.sqrt(scale) * (OUTPUT_FPS / fps)
+def source_frames(n: int, fps: float, scale: float, out_fps: float = OUTPUT_FPS) -> np.ndarray:
+    r = np.sqrt(scale) * (out_fps / fps)
     return np.minimum(np.arange(int(np.floor((n - 1) * r + 1e-9)) + 1) / r, n - 1)
 
 

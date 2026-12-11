@@ -1,10 +1,11 @@
 """Retarget human motion clips onto a MuJoCo robot.
 
     roto prepare --bones-seed DIR [--soma-x DIR] [--soma-rig RIG]
-    roto run --stems FILE --bvh-root DIR --out DIR --workers N [--robot ROBOT] [--soma-rig RIG] [--force] [--limit N]
-    roto one BVH OUT.npz [--stem STEM] [--summary FILE] [--robot ROBOT] [--soma-rig RIG] [--timeout S]
-    roto parc CLIP_PKL OUT.npz [--stem STEM] [--summary FILE] [--robot ROBOT] [--timeout S]
-    roto run_parc --release DIR --out DIR --workers N [--robot ROBOT] [--force] [--limit N]
+    roto run --stems FILE --bvh-root DIR --out DIR --workers N [--robot ROBOT] [--soma-rig RIG] [--fps F] [--force]
+             [--limit N]
+    roto one BVH OUT.npz [--stem STEM] [--summary FILE] [--robot ROBOT] [--soma-rig RIG] [--fps F] [--timeout S]
+    roto parc CLIP_PKL OUT.npz [--stem STEM] [--summary FILE] [--robot ROBOT] [--fps F] [--timeout S]
+    roto run_parc --release DIR --out DIR --workers N [--robot ROBOT] [--fps F] [--force] [--limit N]
 
 prepare  builds the SOMA rig at the uniform shape of BONES-SEED from the user's BONES-SEED download (once)
 run    solves every BONES-SEED SOMA BVH clip of a stem list, each in its own child process (one)
@@ -260,7 +261,7 @@ class Children:
             self.server = None
 
 
-def clip_frames(path: Path, scale: float) -> int:
+def clip_frames(path: Path, scale: float, out_fps: float) -> int:
     try:
         if path.suffix == ".pkl":
             motion = parc.read_original(path)
@@ -269,7 +270,7 @@ def clip_frames(path: Path, scale: float) -> int:
             with open(path) as f:
                 header = soma.read_bvh_header(f)
             n, fps = header[4], soma.frame_rate(header[5])
-        return len(timing.source_frames(n, fps, scale)) if n else 0
+        return len(timing.source_frames(n, fps, scale, out_fps)) if n else 0
     except (OSError, ValueError, IndexError, TypeError, EOFError, ZeroDivisionError, pickle.UnpicklingError):
         return 0
 
@@ -298,11 +299,11 @@ class Job(NamedTuple):
     argv: list[str]
 
 
-def drive(jobs: list[Job], scale: float, noun: str, kind: str, out: Path, workers: int, force: bool,
+def drive(jobs: list[Job], scale: float, fps: float, noun: str, kind: str, out: Path, workers: int, force: bool,
           robot: str, rig: str | None = None) -> int:
     (out / "logs").mkdir(parents=True, exist_ok=True)
     summary = out / "summary.jsonl"
-    todo = [(j, clip_frames(j.source, scale)) for j in jobs if force or not j.dst.exists()]
+    todo = [(j, clip_frames(j.source, scale, fps)) for j in jobs if force or not j.dst.exists()]
     todo.sort(key=lambda jf: -jf[1])
     fixed = os.environ.get("ROTO_THREADS", "").strip()
     threads = ([max(1, min(workers, int(fixed)))] * len(todo) if fixed.isdigit()
@@ -417,8 +418,9 @@ def run(args: argparse.Namespace) -> int:
     for s in stems[:args.limit]:
         date, key = s.split("__", 1)
         bvh, dst = Path(args.bvh_root) / date / f"{key}.bvh", out / date / f"{key}.npz"
-        jobs.append(Job(s, bvh, dst, ["one", str(bvh), str(dst), "--soma-rig", str(args.soma_rig)]))
-    return drive(jobs, scale, "stems", "bvh", out, args.workers, args.force, args.robot, str(args.soma_rig))
+        argv = ["one", str(bvh), str(dst), "--soma-rig", str(args.soma_rig), "--fps", str(args.fps)]
+        jobs.append(Job(s, bvh, dst, argv))
+    return drive(jobs, scale, args.fps, "stems", "bvh", out, args.workers, args.force, args.robot, str(args.soma_rig))
 
 
 def run_parc(args: argparse.Namespace) -> int:
@@ -426,9 +428,9 @@ def run_parc(args: argparse.Namespace) -> int:
     jobs = []
     for c in parc.original_clips(args.release)[:args.limit]:
         dst = out / c.parent.name / f"{c.stem}.npz"
-        jobs.append(Job(f"{c.parent.name}__{c.stem}", c, dst, ["parc", str(c), str(dst)]))
-    return drive(jobs, float(load_robot(args.robot).parc["height_scale"]), "clips", "clip", out, args.workers,
-                 args.force, args.robot)
+        jobs.append(Job(f"{c.parent.name}__{c.stem}", c, dst, ["parc", str(c), str(dst), "--fps", str(args.fps)]))
+    return drive(jobs, float(load_robot(args.robot).parc["height_scale"]), args.fps, "clips", "clip", out,
+                 args.workers, args.force, args.robot)
 
 
 def input_paths(args: argparse.Namespace):
@@ -451,6 +453,12 @@ def positive(s: str) -> int:
     if int(s) < 1:
         raise argparse.ArgumentTypeError(f"{s} is less than 1")
     return int(s)
+
+
+def rate(s: str) -> float:
+    if not float(s) > 0:
+        raise argparse.ArgumentTypeError(f"{s} is not above 0")
+    return float(s)
 
 
 def main(argv: list[str] | None = None) -> int | None:
@@ -489,6 +497,9 @@ def main(argv: list[str] | None = None) -> int | None:
                        help=f"{robots}{extra} (default: a3_ultra_t3d0, the AgiBot A3 Ultra T3.0)")
     for p, note in ((b, "output file"), (r, "SOMA rig (run passes it to each child)"), (o, "SOMA rig")):
         p.add_argument("--soma-rig", metavar="RIG", default=soma.RIG, help=f"{note} (default: {soma.RIG})")
+    for p in (r, o, c, q):
+        p.add_argument("--fps", type=rate, default=timing.OUTPUT_FPS, metavar="F",
+                       help="output frame rate (default: 30)")
     for p, driver in ((o, "run"), (c, "run_parc")):
         p.add_argument("--timeout", type=positive, metavar="S",
                        help=f"end the process with SIGALRM after S seconds ({driver} passes the timeout of the clip)")
@@ -516,7 +527,8 @@ def main(argv: list[str] | None = None) -> int | None:
         return 1 if (run if args.cmd == "run" else run_parc)(args) else 0
     t0 = time.perf_counter()
     robot = load_robot(args.robot)
-    clip = soma.load_clip(args.input, robot, args.soma_rig) if args.cmd == "one" else parc.load_clip(args.input, robot)
+    clip = (soma.load_clip(args.input, robot, args.soma_rig, args.fps) if args.cmd == "one"
+            else parc.load_clip(args.input, robot, args.fps))
     rec = solve_clip(clip, robot, args.out, args.stem or clip.name, t0)
     if args.summary:
         append_summary(Path(args.summary), rec)

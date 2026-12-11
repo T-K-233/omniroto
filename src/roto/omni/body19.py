@@ -100,7 +100,8 @@ def skin(pos: np.ndarray, rot: np.ndarray, off: np.ndarray, W: np.ndarray) -> np
 
 
 def load_clip(npz: str | Path, robot: Robot, rig: str | Path = soma_reader.RIG, start: float = 0.0,
-              end: float | None = None, meshes: dict | None = None, kinds: tuple | None = None) -> ObjectClip:
+              end: float | None = None, meshes: dict | None = None, kinds: tuple | None = None,
+              out_fps: float = timing.OUTPUT_FPS) -> ObjectClip:
     soma = soma_reader.bound_rig(robot, rig)
     with np.load(npz) as z:
         data = {k: z[k] for k in z.files}
@@ -113,7 +114,7 @@ def load_clip(npz: str | Path, robot: Robot, rig: str | Path = soma_reader.RIG, 
         raise ValueError(f"{npz}: the window {start} to {end} s holds {hi - lo} frames")
     off, W, s_h = rest_skin(soma, data["rest"].astype(np.float64))
     s = float(soma["smpl_scale"]) / s_h
-    tau = timing.source_frames(hi - lo, fps, s)
+    tau = timing.source_frames(hi - lo, fps, s, out_fps)
     rot = Rotation.from_quat(data["quat"][lo:hi].reshape(-1, 4)[:, [1, 2, 3, 0]]).as_matrix().reshape(hi - lo, 19, 3, 3)
     rot, pos = timing.resample(rot, data["pos"][lo:hi].astype(np.float64), tau)
     tg, nt = [], []
@@ -126,7 +127,7 @@ def load_clip(npz: str | Path, robot: Robot, rig: str | Path = soma_reader.RIG, 
     down = np.array([0.0, 0.0, floor["z0"]])
     feet = [BODIES.index(b) for b in ("left_toe", "right_toe", "left_foot", "right_foot")]
     ft = s * (pos[:, feet] - down)
-    src = Source(fps=timing.OUTPUT_FPS, targets=s * (targets - down), normal_targets=normals, toe=ft[:, :2],
+    src = Source(fps=out_fps, targets=s * (targets - down), normal_targets=normals, toe=ft[:, :2],
                  heel=ft[:, 2:])
     scene = []
     if "obj_names" in data:

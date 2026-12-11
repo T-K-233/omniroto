@@ -38,12 +38,13 @@ def flight_bvh(path, n: int, v0: float):
     return path
 
 
+@pytest.mark.parametrize("fps", (timing.OUTPUT_FPS, 50.0))
 @pytest.mark.parametrize("name", ROBOTS)
-def test_a_bvh_clip_in_flight_falls_at_g(tmp_path, name):
+def test_a_bvh_clip_in_flight_falls_at_g(tmp_path, name, fps):
     T, v0 = 41, 4.0
     rig = soma.bound_rig(load_robot(name), conftest.RIG)
     s = float(rig["smpl_scale"])
-    src = soma.source_from_bvh(flight_bvh(tmp_path / "flight.bvh", 4 * (T - 1) + 1, v0), rig)
-    assert src.fps == timing.OUTPUT_FPS and len(src.targets) == int(np.floor((T - 1) * np.sqrt(s))) + 1
+    src = soma.source_from_bvh(flight_bvh(tmp_path / "flight.bvh", 4 * (T - 1) + 1, v0), rig, fps)
+    assert src.fps == fps and len(src.targets) == int(np.floor((T - 1) / 30 * fps * np.sqrt(s) + 1e-9)) + 1
     acc, speed, _ = np.polyfit(np.arange(len(src.heel)) / src.fps, src.heel[:, 0, 2], 2)
     assert 2 * acc == pytest.approx(-G, rel=2e-3) and speed == pytest.approx(np.sqrt(s) * v0, rel=2e-3)
