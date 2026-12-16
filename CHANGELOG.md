@@ -9,6 +9,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - `--fps` of `roto` and `roto-omni`, and `out_fps` of `timing.source_frames` and the readers, set the output frame
   rate. The default stays 30 fps.
+- `SceneObject.holds`: a robot body that holds an object touches it even if the source leaves a gap of up to 0.15 m.
+
+### Fixed
+
+- `obj_snap` and the `end_*` measures ignored a hand or foot with a body fixed to it. The fix changes the `qpos` of
+  clips with objects for robots with fixed bodies.
 
 ## [0.2.0] - 2026-12-09
 

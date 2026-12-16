@@ -92,7 +92,8 @@ objects, their trajectories and their timing by the same factor (`omni/body19.py
   to the object holds it without sliding.
 - Object contact, normal (`w_obj_gap`): such a slot keeps a target distance to the object, Huber as the contact rows.
   The target is its source distance; with `obj_snap` a hand or foot whose source comes within `obj_contact_full`
-  touches the object. Each body weighs at most `w_obj_gap`.
+  touches the object. Each body weighs at most `w_obj_gap`. A body in `SceneObject.holds` touches the nearest object it
+  holds if the source gap is at most HOLD_FULL (0.15 m). This pull fades to zero at HOLD_ZERO (0.25 m).
 - Interaction mesh (`w_mesh`, `omni/mesh.py`): at every frame a Delaunay tetrahedralization over `mesh_slots`
   source slots, `mesh_obj_samples` points of every object and a lattice of floor points (`mesh_ground`). With L the
   matrix I - D^-1 A of its edges, the cost is 0.5 `w_mesh` |L (p - p_src)|^2 over the vertices: the object and floor

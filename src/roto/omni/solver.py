@@ -30,8 +30,7 @@ class OmniSolver(Solver):
         if cfg.stance == "hard":
             self.contact = c._replace(weight=[f * np.where(p, cfg.w_stance, cfg.w_contact)
                                               for f, p in zip(c.fade, c.planted)])
-        is_obj = np.isin(np.arange(m.nbody), self.scene_body)
-        ends = np.setdiff1d(np.arange(1, m.nbody)[~is_obj[1:]], m.body_parentid)
+        ends = np.setdiff1d(objects.end_bodies(m), self.scene_body)
         rows, gap, self.calm, near = objects.scene_rows(self.targets, self.objects, self.slot_bid, ends, self.fps, cfg)
         if rows is not None:
             self.contact = objects.merge_rows(self.contact, rows)
