@@ -9,6 +9,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - `--fps` of `roto` and `roto-omni`, and `out_fps` of `timing.source_frames` and the readers, set the output frame
   rate. The default stays 30 fps.
+- `SceneObject.holds`, the robot bodies that hold an object at each frame. They touch it also where the source leaves a
+  gap of up to 0.25 m.
 
 ### Fixed
 

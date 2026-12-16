@@ -15,6 +15,8 @@ from .config import OmniConfig
 
 BODY_PREFIX = "object_"
 SNAP_CLEAR = 0.003
+HOLD_FULL = 0.15
+HOLD_ZERO = 0.25
 MESH_FAR = 0.30
 
 
@@ -26,6 +28,7 @@ class SceneObject:
     quat: np.ndarray
     vertices: np.ndarray = field(init=False)
     faces: np.ndarray = field(init=False)
+    holds: dict[int, np.ndarray] | None = None
 
     def __post_init__(self):
         pts = np.asarray(self.points, dtype=np.float64)
@@ -195,6 +198,20 @@ def gap_rows(src: SourceDistances, slot_body: np.ndarray, end_bodies: np.ndarray
     return out
 
 
+def hold(src: SourceDistances, objects: tuple, slot_body: np.ndarray, cfg: OmniConfig, sigma: float) -> None:
+    floor = cfg.obj_margin + SNAP_CLEAR
+    for b in {b for o in objects for b in o.holds or ()}:
+        sel = slot_body == b
+        near = np.stack([h[:, sel].min(axis=1) for h in src.h])
+        held = np.stack([(o.holds or {}).get(b, np.zeros(near.shape[1])) for o in objects])
+        nearest = np.where(held > 0, near, np.inf).argmin(axis=0)
+        for i, h in enumerate(src.h):
+            w = held[i] * (nearest == i) * fade(near[i], HOLD_FULL, HOLD_ZERO)
+            if sigma > 0:
+                w = gaussian_filter1d(w, 2.0 * sigma, mode="nearest")
+            h[:, sel] -= (w * np.maximum(near[i] - floor, 0.0))[:, None]
+
+
 def scene_rows(targets: np.ndarray, objects: tuple, slot_body: np.ndarray, end_bodies: np.ndarray, fps: float,
                cfg: OmniConfig) -> tuple[ContactRows | None, list | None, tuple, np.ndarray | None]:
     if not objects:
@@ -203,6 +220,7 @@ def scene_rows(targets: np.ndarray, objects: tuple, slot_body: np.ndarray, end_b
     src = SourceDistances(targets, objects, MESH_FAR)
     calm = tuple(smoothed(o, sigma) for o in objects)
     src_calm = SourceDistances(targets, calm, MESH_FAR) if sigma > 0 else src
+    hold(src_calm, objects, slot_body, cfg, sigma)
     rows = contact_rows(src_calm, calm, slot_body, fps, cfg, sigma) if cfg.w_obj_contact > 0 else None
     gap = (gap_rows(src_calm, slot_body, end_bodies, cfg, steadiness(src, objects, fps, cfg), sigma)
            if cfg.w_obj_gap > 0 else None)

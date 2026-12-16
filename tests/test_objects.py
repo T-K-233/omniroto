@@ -101,6 +101,20 @@ def test_a_body_with_fixed_children_is_an_end_body():
     assert [model.body(b).name for b in objects.end_bodies(model)] == ["hand"]
 
 
+def test_a_holding_body_touches_the_nearest_object_it_holds():
+    T, gap = 3, np.array([0.08, 0.20, 0.30])
+    tg = np.zeros((T, 2, 3))
+    tg[:, 0, 0], tg[:, 1, 0] = 0.2 + gap, 0.25 + gap
+    near, far = _box(T), _box(T, np.tile([-0.05, 0.0, 0.0], (T, 1)))
+    near.holds = far.holds = {5: np.ones(T)}
+    src = objects.SourceDistances(tg, (near, far), np.inf)
+    objects.hold(src, (near, far), np.array([5, 5]), CFG, 0.0)
+    floor = CFG.obj_margin + objects.SNAP_CLEAR
+    assert np.allclose(src.h[0][0], [floor, floor + 0.05]) and np.allclose(src.h[0][2], [0.30, 0.35])
+    assert floor < src.h[0][1, 0] < 0.20
+    assert np.allclose(src.h[1], gap[:, None] + [0.05, 0.10])
+
+
 def test_laplacian_rows_and_the_rigid_motion_of_the_mesh():
     rng = np.random.default_rng(2)
     p = rng.normal(size=(30, 3))
