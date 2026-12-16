@@ -1,3 +1,4 @@
+import mujoco
 import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
@@ -88,6 +89,16 @@ def test_gap_rows_snap_the_end_bodies_and_share_the_weight():
     assert np.allclose(w[:2], 0.5 * CFG.w_obj_gap) and np.isclose(w[2:].sum(), CFG.w_obj_gap)
     (_, _, _, plain), = objects.gap_rows(src, body, np.array([5]), OmniConfig(obj_snap=False))[0]
     assert np.allclose(plain[:2], [0.01, 0.03])
+
+
+def test_a_body_with_fixed_children_is_an_end_body():
+    model = mujoco.MjModel.from_xml_string("""
+        <mujoco><worldbody><body name="root"><freejoint/><geom size=".1"/>
+          <body name="arm"><joint/><geom size=".1"/>
+            <body name="hand"><joint/><geom size=".1"/><body name="tool"><geom size=".1"/></body></body>
+          </body>
+        </body></worldbody></mujoco>""")
+    assert [model.body(b).name for b in objects.end_bodies(model)] == ["hand"]
 
 
 def test_laplacian_rows_and_the_rigid_motion_of_the_mesh():

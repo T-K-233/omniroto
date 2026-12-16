@@ -78,6 +78,11 @@ def model_with_scene(model_path: str, ground: np.ndarray,
             np.array([model.geom(n).id for n in names], dtype=int))
 
 
+def end_bodies(model: mujoco.MjModel) -> np.ndarray:
+    links = np.flatnonzero(model.body_weldid == np.arange(model.nbody))[1:]
+    return np.setdiff1d(links, model.body_weldid[model.body_parentid[links]])
+
+
 class SourceDistances:
     def __init__(self, targets: np.ndarray, objects: tuple, reach: float):
         self.x, self.h, self.n = [], [], []

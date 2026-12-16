@@ -10,6 +10,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `--fps` of `roto` and `roto-omni`, and `out_fps` of `timing.source_frames` and the readers, set the output frame
   rate. The default stays 30 fps.
 
+### Fixed
+
+- `obj_snap` did not act on a hand or foot with a body fixed to it, so such a hand stayed a few cm off the object. The
+  `qpos` of a clip with objects changes for these robots. The `end_*` fields of `omni.measure` count them now.
+
 ## [0.2.0] - 2026-12-09
 
 ### Added

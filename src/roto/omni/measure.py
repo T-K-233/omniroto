@@ -56,7 +56,7 @@ def object_measures(q: np.ndarray, clip, robot, cfg) -> dict:
         return float(f(x, *a)) if np.size(x) else float("nan")
 
     names = [f"{model.body(int(b)).name}:{clip.objects[i].name}" for (b, i), on in zip(pairs, touch.any(axis=0)) if on]
-    ends = np.setdiff1d(np.arange(1, model.nbody), model.body_parentid)
+    ends = objects.end_bodies(model)
     end = np.array([b in ends for b, _ in pairs])
     end_gap = d[:, end][touch[:, end]] * 1000
     return dict(obj_gap_mm_med=stat(np.median, gap), obj_gap_mm_p95=stat(np.percentile, gap, 95),
