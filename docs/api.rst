@@ -271,7 +271,7 @@ a subclass of ``roto.Solver`` on the same engine.
 .. autoclass:: roto.omni.SceneObject
 
    A rigid object: the convex hull of ``points`` (object frame, m) with its pose at every frame, ``pos`` (T, 3) and
-   ``quat`` (T, 4, w x y z). ``holds`` names the robot bodies that hold it: body id to a (T,) weight, 0 to 1.
+   ``quat`` (T, 4, w x y z). ``holds`` maps the id of each body that holds it to a (T,) weight, 0 to 1.
 
 .. autoclass:: roto.omni.ObjectProblem
 

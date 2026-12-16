@@ -92,10 +92,8 @@ objects, their trajectories and their timing by the same factor (`omni/body19.py
   to the object holds it without sliding.
 - Object contact, normal (`w_obj_gap`): such a slot keeps a target distance to the object, Huber as the contact rows.
   The target is its source distance; with `obj_snap` a hand or foot whose source comes within `obj_contact_full`
-  touches the object. Each body weighs at most `w_obj_gap`. A body with fixed children, such as a hand with a tool
-  frame, is still a hand. A body that holds an object (`SceneObject.holds`) touches it also where the source leaves a
-  gap: its source distances drop until the nearest slot touches, in full up to HOLD_FULL (0.15 m) and not at all from
-  HOLD_ZERO (0.25 m) on, where the label is wrong. If a body holds more objects, it touches the nearest one.
+  touches the object. Each body weighs at most `w_obj_gap`. A body in `SceneObject.holds` touches the nearest object it
+  holds if the source gap is at most HOLD_FULL (0.15 m). This pull fades to zero at HOLD_ZERO (0.25 m).
 - Interaction mesh (`w_mesh`, `omni/mesh.py`): at every frame a Delaunay tetrahedralization over `mesh_slots`
   source slots, `mesh_obj_samples` points of every object and a lattice of floor points (`mesh_ground`). With L the
   matrix I - D^-1 A of its edges, the cost is 0.5 `w_mesh` |L (p - p_src)|^2 over the vertices: the object and floor
@@ -245,8 +243,8 @@ The [API reference](api.rst) defines each setting; solver internals are module c
 - A BVH clip stands on the floor plane z = 0.
 - An object is its convex hull: a hand cannot reach into a concave object (a bowl, a handle), and the object rows
   act on colliders and slots at the frames only. The source skin is a generic body without finger motion, so the
-  source distance of a hand to a held object is good to a few cm; `obj_snap` and `SceneObject.holds` close it. With
-  the object contact rows a clip more often stops at `max_iter`.
+  source distance of a hand to a held object is good to a few cm; `obj_snap` closes it. With the object contact rows
+  a clip more often stops at `max_iter`.
 - No contact row acts along the ground normal ([Ground](#ground)): only the point tracking pulls a slot in contact
   down to the ground, so a stance foot can rest a few mm above it. On 1000 BONES-SEED clips on the A3, the QA
   `hover_mm_med` is positive on 895 of the 998 clips that measure it, median 3.7 mm.
